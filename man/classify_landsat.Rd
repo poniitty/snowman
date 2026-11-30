@@ -24,7 +24,8 @@ classify_landsat(
 \code{latest_LC08.rds} (e.g. downloaded with \code{\link[=download_model]{download_model()}} or trained yourself). NULL (default), or a
 model missing from the directory: the models included in snowman (\code{\link[=snowman_model_file]{snowman_model_file()}}).}
 
-\item{workers}{A numeric value representing the number of workers for parallel processing.}
+\item{workers}{Number of images classified in parallel; at most the cores available to the R
+session (\code{parallelly::availableCores()}) are used.}
 
 \item{force}{Logical, if TRUE classification will be run also for images with previously classified.}
 }

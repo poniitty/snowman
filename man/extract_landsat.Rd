@@ -21,7 +21,9 @@ extract_landsat(
   retry_rounds = 2,
   retry_wait = 60,
   http_retries = 10,
-  http_retry_delay = 5
+  http_retry_delay = 5,
+  process_workers = NULL,
+  temp_dir = NULL
 )
 }
 \arguments{
@@ -46,8 +48,8 @@ cloudiness of the AOI itself is then checked from the downloaded image (less tha
 
 \item{base_landsat_dir}{A character string representing the base directory for Landsat imagery.}
 
-\item{workers}{A numeric value representing the number of workers for parallel processing.
-Setting workers > 1 (default) enables parallel computing.}
+\item{workers}{Number of parallel workers for the downloads. Downloads are network-bound, so more
+workers than cores helps (e.g. twice the cores).}
 
 \item{data_source}{A character string representing the data source (currently only option is "rstac").}
 
@@ -61,6 +63,14 @@ Setting workers > 1 (default) enables parallel computing.}
 
 \item{http_retries, http_retry_delay}{GDAL's own retries of failed HTTP requests and the initial
 delay in seconds (GDAL_HTTP_MAX_RETRY, GDAL_HTTP_RETRY_DELAY).}
+
+\item{process_workers}{Number of workers for checking the images and the coverages after the
+download, which are CPU- and memory-bound. NULL (default): \code{workers}, but at most the cores
+available to the R session (\code{parallelly::availableCores()}, which respects Slurm allocations).}
+
+\item{temp_dir}{Directory for terra's temporary files. NULL (default): \code{temp_terra} in
+\code{base_landsat_dir}. On HPC systems the node-local disk (e.g. \code{Sys.getenv("TMPDIR")}) is faster
+for these short-lived files.}
 }
 \value{
 A tibble containing the metadata of all usable Landsat scenes of the site (the content

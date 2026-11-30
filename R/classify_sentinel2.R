@@ -205,7 +205,11 @@ s2_baseline <- function(image_df, file) {
 #' 1 GB per parallel worker). terra judges the free memory from the whole node, not from the job's
 #' memory limit, so without a limit it can exceed the memory of a Slurm job or RStudio session and
 #' crash R.
-#' @param workers Number of parallel workers for the per-scene and per-band steps (default 1). Plan
+#' @param temp_dir Directory for the temporary files (the masked scenes behind the median images and
+#' indices, and terra's own temporary files). NULL (default): the predictor folder (and terra's
+#' setting). On HPC systems the node-local disk (e.g. `Sys.getenv("TMPDIR")`) is faster.
+#' @param workers Number of parallel workers for the per-scene and per-band steps (default 1; at most
+#' the cores available to the R session). Plan
 #' about 2 GB of memory per worker.
 #' @param median_images Calculate the monthly median images? NULL (default): only if the model uses
 #' them (the median images are the slowest part of this function and need much disk space; the
@@ -218,7 +222,7 @@ s2_baseline <- function(image_df, file) {
 calc_predictors_s2 <- function(image_df, site_name, base_sentinel2_dir, max_per_month = 15,
                                n_indices = 5, median_mask = c(3, 8, 9, 10), index_mask = NULL,
                                force = FALSE, memmax = 4, workers = 1, median_images = NULL,
-                               model_file = NULL) {
+                               model_file = NULL, temp_dir = NULL) {
   # median images: by the user's choice, but always if the model uses them
   req <- s2_model_requirements(model_file)
   if (is.null(req) && !is.null(model_file)) stop("Model file not found: ", model_file)
@@ -232,6 +236,12 @@ calc_predictors_s2 <- function(image_df, site_name, base_sentinel2_dir, max_per_
 
   old_mem <- s2_terra_memory(memmax)
   on.exit(terra::terraOptions(memmax = old_mem), add = TRUE)
+  workers <- cpu_workers(workers, "the predictors")
+  if (!is.null(temp_dir)) {
+    old_tmp <- terra::terraOptions(print = FALSE)$tempdir
+    terra::terraOptions(tempdir = snowman_temp_dir(temp_dir, NULL))
+    on.exit(terra::terraOptions(tempdir = old_tmp), add = TRUE)
+  }
   # parallel map over scenes / bands (own workers; the caller's plan is restored afterwards)
   pmap <- function(X, FUN, ...) {   # FUN: a package function (no closure over this frame)
     if (workers <= 1 || length(X) <= 1) return(lapply(X, FUN, ...))
@@ -273,7 +283,8 @@ calc_predictors_s2 <- function(image_df, site_name, base_sentinel2_dir, max_per_
     message("Monthly median images skipped (not used by the model; median_images = TRUE calculates them)")
   } else if (force || !all(file.exists(med_files))) {
     unlink(list.files(predictor_dir, pattern = "^medians2_[0-9]+\\.tif$", full.names = TRUE))
-    tmp_dir <- file.path(predictor_dir, "tmp_medians")
+    tmp_dir <- if (is.null(temp_dir)) file.path(predictor_dir, "tmp_medians") else
+      file.path(snowman_temp_dir(temp_dir, NULL), paste0(site_name, "_tmp_medians"))
     dir.create(tmp_dir, showWarnings = FALSE)
     on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
 
@@ -350,8 +361,9 @@ calc_predictors_s2 <- function(image_df, site_name, base_sentinel2_dir, max_per_
       dplyr::arrange(dplyr::desc(clear_proportion)) %>%
       dplyr::slice_head(n = n_indices) %>%
       dplyr::ungroup()
-    tmp_dir_i <- file.path(predictor_dir, "tmp_indices")
-    dir.create(tmp_dir_i, showWarnings = FALSE)
+    tmp_dir_i <- if (is.null(temp_dir)) file.path(predictor_dir, "tmp_indices") else
+      file.path(snowman_temp_dir(temp_dir, NULL), paste0(site_name, "_tmp_indices"))
+    dir.create(tmp_dir_i, showWarnings = FALSE, recursive = TRUE)
     on.exit(unlink(tmp_dir_i, recursive = TRUE), add = TRUE)
     message("median indices from ", nrow(idf), " scenes")
     ifs <- file.path(tmp_dir_i, sprintf("i_%03d.tif", seq_len(nrow(idf))))   # on disk, not in memory
@@ -766,7 +778,8 @@ s2_pair_names <- function(nms) s2_pairs(nms)$name
 #' @param model_file Path of the model (`.rds`): a model made with [s2_model()] (random forest or
 #' LightGBM), or a plain `randomForestSRC` model. NULL (default): the model included in snowman
 #' ([snowman_model_file()]).
-#' @param workers Number of images classified in parallel. Limited to what the memory of the job allows
+#' @param workers Number of images classified in parallel. Limited to the cores available to the R
+#' session and to what the memory of the job allows
 #' (about `memmax + 2.5` GB per worker; the limit is read from the job's cgroup, e.g. a Slurm job or
 #' an RStudio session on an HPC system). The workers are started for this call and stopped at its end
 #' (so memory is not carried over from one landscape to the next). If a worker stops (e.g. killed for
@@ -810,7 +823,7 @@ classify_sentinel2 <- function(image_df, site_name, base_sentinel2_dir, model_fi
                      memmax = memmax)
   }
   unlink(list.files(class_dir, pattern = "\\.part\\.tif$", full.names = TRUE))   # leftovers of crashed runs
-  workers <- min(workers, nrow(image_df), limit_workers(workers, memmax + 2.5))
+  workers <- min(cpu_workers(workers, "classification"), nrow(image_df), limit_workers(workers, memmax + 2.5))
   if (workers <= 1 || nrow(image_df) <= 2) {
     lss <- lapply(image_df$file, run_one, paral = FALSE)
   } else {

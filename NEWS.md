@@ -1,5 +1,21 @@
 # snowman (development version)
 
+## Workers and temporary files
+
+* Downloads and processing use separate numbers of workers. `workers` sets the downloads (network-bound,
+  more workers than cores helps); the CPU- and memory-bound steps (checking, mosaicking and coverages
+  in `extract_sentinel2()` and `extract_landsat()`, the predictors, classification and snow metrics)
+  use at most the cores available to the R session (`parallelly::availableCores()`, which respects
+  Slurm allocations). New argument `process_workers` in `extract_sentinel2()` and `extract_landsat()`.
+  Earlier, a download plan with e.g. 16 workers on an 8-core session was reused for the processing
+  steps, which could kill workers ("error writing to connection").
+* Workers started by `extract_sentinel2()` and `extract_landsat()` are stopped when the function exits,
+  and `classify_landsat()` sets its own plan instead of reusing a running one, so idle download workers
+  are no longer reused for CPU-heavy steps.
+* New argument `temp_dir` in `extract_sentinel2()`, `extract_landsat()`, `calc_predictors_s2()` and
+  `calc_snow_variables()` for the temporary files, e.g. the node-local disk of an HPC node
+  (`temp_dir = Sys.getenv("TMPDIR")`). The default places them as before.
+
 ## Full AOI coverage of images on tile borders
 
 * `extract_sentinel2()` and `extract_landsat()` judge the catalogue cloud cover (`minclouds`) per
