@@ -72,7 +72,9 @@
 #' included in snowman ([snowman_model_file()]).
 #' @return A tibble containing the metadata of all usable Sentinel-2 scenes of the site (the content
 #' of `s2s_final.csv`, including the processing baseline of each scene in `PROCESSING_BASELINE`, used
-#' to harmonise the reflectance offset of baseline 04.00 and later), or NULL if there are none. Scenes that could not be downloaded in this run
+#' to harmonise the reflectance offset of baseline 04.00 and later, and the acquisition geometry in
+#' `SUN_ELEVATION`, `SUN_AZIMUTH` and `RELATIVE_ORBIT`; scenes of earlier runs that lack the latter two get
+#' them on a re-run covering their dates), or NULL if there are none. Scenes that could not be downloaded in this run
 #' are in `attr(result, "failed")`.
 #' @export
 #' @import rstac dplyr sf terra lubridate stringr parallel tibble readr ggplot2 future future.apply lwgeom
@@ -263,13 +265,19 @@ extract_sentinel2 <- function(aoi,
 
   # s2s.csv: catalogue metadata of every downloaded scene (also of those later
   # rejected), accumulated over runs
-  meta_cols <- c("id", "file", "DATE_ACQUIRED", "CLOUD_COVER", "SUN_ELEVATION", "PROCESSING_BASELINE")
+  meta_cols <- c("id", "file", "DATE_ACQUIRED", "CLOUD_COVER", "SUN_ELEVATION", "PROCESSING_BASELINE",
+                 s2_geometry_cols)
   meta <- if (!is.null(dl$meta)) dl$meta %>% mutate(across(everything(), as.character)) else NULL
   if (file.exists(file.path(area_sentinel2_dir, "s2s.csv"))) {
     old_meta <- readr::read_csv(file.path(area_sentinel2_dir, "s2s.csv"), show_col_types = FALSE,
                                 col_types = readr::cols(.default = "c"))
     meta <- bind_rows(old_meta[, intersect(meta_cols, names(old_meta))], meta)
   }
+  # acquisition geometry (relative orbit, sun azimuth) also for scenes of earlier runs that lack it
+  meta <- s2_fill_geometry(meta, dl$props)
+  n_prev_missing <- s2_n_missing_geometry(prev_final)
+  prev_final <- s2_fill_geometry(prev_final, dl$props)
+  geometry_added <- n_prev_missing > s2_n_missing_geometry(prev_final)
   if (!is.null(meta) && nrow(meta) > 0) {
     meta <- meta %>% distinct(file, .keep_all = TRUE)
     write_csv(meta, file.path(area_sentinel2_dir, "s2s.csv"))
@@ -299,6 +307,10 @@ extract_sentinel2 <- function(aoi,
       return(NULL)
     }
     out <- readr::type_convert(prev_final, col_types = readr::cols())
+    if (geometry_added) {
+      write_csv(out, final_file)
+      message("Acquisition geometry (relative orbit, sun azimuth) added to the scenes of ", final_file)
+    }
     attr(out, "failed") <- failed
     return(out)
   }
@@ -401,6 +413,52 @@ extract_sentinel2 <- function(aoi,
   return(final)
 }
 
+# Columns of the scene tables with the acquisition geometry of a scene, from the catalogue items:
+# the relative orbit (sat:relative_orbit; scenes of the same relative orbit share the viewing
+# geometry, so it identifies systematic view-angle differences) and the sun azimuth (view:sun_azimuth;
+# the sun elevation is in SUN_ELEVATION). NA when the item does not have the property.
+s2_geometry_cols <- c("RELATIVE_ORBIT", "SUN_AZIMUTH")
+
+# Internal: acquisition geometry of catalogue items, by the image file name that process_feature_s2()
+# writes for them (one row per item file name)
+s2_geometry_props <- function(features) {
+  if (!length(features)) {
+    return(tibble(file = character(0), RELATIVE_ORBIT = character(0), SUN_AZIMUTH = character(0)))
+  }
+  val <- function(x) if (is.null(x) || length(x) == 0) NA_character_ else as.character(x[[1]])
+  tibble(file           = vapply(features, s2_item_file, character(1)),
+         RELATIVE_ORBIT = vapply(features, function(x) val(x$properties$`sat:relative_orbit`), character(1)),
+         SUN_AZIMUTH    = vapply(features, function(x) val(x$properties$`view:sun_azimuth`), character(1))) %>%
+    distinct(file, .keep_all = TRUE)
+}
+
+# Internal: adds the geometry columns to a scene table (character columns, as the tables are read)
+# and fills their missing values from `props` (output of s2_geometry_props()), matched by file name.
+# Images mosaicked from several tiles keep the name of their first tile, whose item gives the values
+# (the tiles of an acquisition share the relative orbit). Scenes outside the period searched in this
+# run stay NA.
+s2_fill_geometry <- function(tbl, props) {
+  if (is.null(tbl)) return(NULL)
+  for (nm in s2_geometry_cols) {
+    if (!nm %in% names(tbl)) tbl[[nm]] <- NA_character_
+    tbl[[nm]] <- as.character(tbl[[nm]])
+  }
+  if (is.null(props) || nrow(props) == 0 || nrow(tbl) == 0) return(tbl)
+  ix <- match(tbl$file, props$file)
+  for (nm in s2_geometry_cols) {
+    miss <- is.na(tbl[[nm]]) & !is.na(ix)
+    tbl[[nm]][miss] <- props[[nm]][ix[miss]]
+  }
+  tbl
+}
+
+# Internal: number of missing geometry values in a scene table (0 for NULL)
+s2_n_missing_geometry <- function(tbl) {
+  if (is.null(tbl)) return(0)
+  sum(vapply(s2_geometry_cols, function(nm) if (nm %in% names(tbl)) sum(is.na(tbl[[nm]])) else nrow(tbl),
+             numeric(1)))
+}
+
 # Internal Function: scene metadata from the image file names
 # (<satid>_MSIL2A_<tile>_<date>_<processing date>_<time>GMT.tif)
 parse_s2_files <- function(s2s, site_name) {
@@ -442,6 +500,10 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
 
   # Search (all pages, retried if the API is busy)
   it_obj <- stac_search_all("sentinel-2-l2a", aoi, start_date, end_date)
+
+  # Acquisition geometry of every item found (before any filtering), by image file name: used for the
+  # new scenes and to complete the scene tables of earlier runs (see s2_fill_geometry())
+  props <- s2_geometry_props(it_obj$features)
 
   # scene group of a catalogue item <sat>_<tile>_<date> (the form of the `groups` argument), and its
   # key <sat>_<tile>_<date>_<time> in the same form as group_from_file() (the time separates two
@@ -485,7 +547,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
 
   if (length(it_obj$features) == 0) {
     print("No new Sentinel-2 scenes to download!")
-    return(list(meta = NULL, log = NULL))
+    return(list(meta = NULL, log = NULL, props = props))
   }
 
   suppressMessages({
@@ -507,7 +569,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
 
   if (nrow(itst) == 0) {
     print("No new Sentinel-2 scenes to download!")
-    return(list(meta = NULL, log = NULL))
+    return(list(meta = NULL, log = NULL, props = props))
   }
 
   itst$area <- as.numeric(st_area(itst)) / (1000 * 1000)
@@ -609,7 +671,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
       select(-.acq, -.known)
     if (nrow(itst) == 0) {
       print("No new Sentinel-2 scenes to download (max_per_month reached)!")
-      return(list(meta = NULL, log = NULL))
+      return(list(meta = NULL, log = NULL, props = props))
     }
   }
 
@@ -655,7 +717,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
   # unknown items are partial duplicates of downloaded scenes)
   if (length(it_obj$features) == 0) {
     print("No new Sentinel-2 scenes to download!")
-    return(list(meta = NULL, log = NULL))
+    return(list(meta = NULL, log = NULL, props = props))
   }
   message(length(it_obj$features), " Sentinel-2 scene(s) to download")
 
@@ -718,9 +780,10 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
     st_drop_geometry() %>%
     filter(file %in% ok_files) %>%
     mutate(DATE_ACQUIRED = ymd(DATE_ACQUIRED)) %>%
+    left_join(props, by = "file") %>%
     rownames_to_column("id")
 
-  return(list(meta = idsALL, log = res))
+  return(list(meta = idsALL, log = res, props = props))
 }
 
 #' Internal Function: Parallel Feature Processing (Sentinel-2) with Grid Alignment

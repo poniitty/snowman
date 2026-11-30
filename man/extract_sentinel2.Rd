@@ -103,7 +103,9 @@ included in snowman (\code{\link[=snowman_model_file]{snowman_model_file()}}).}
 \value{
 A tibble containing the metadata of all usable Sentinel-2 scenes of the site (the content
 of \code{s2s_final.csv}, including the processing baseline of each scene in \code{PROCESSING_BASELINE}, used
-to harmonise the reflectance offset of baseline 04.00 and later), or NULL if there are none. Scenes that could not be downloaded in this run
+to harmonise the reflectance offset of baseline 04.00 and later, and the acquisition geometry in
+\code{SUN_ELEVATION}, \code{SUN_AZIMUTH} and \code{RELATIVE_ORBIT}; scenes of earlier runs that lack the latter two get
+them on a re-run covering their dates), or NULL if there are none. Scenes that could not be downloaded in this run
 are in \code{attr(result, "failed")}.
 }
 \description{
