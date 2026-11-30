@@ -9,7 +9,8 @@
 #' @param model_dir Optional directory with your own `latest_TM05.rds`, `latest_LE07.rds` and/or
 #' `latest_LC08.rds` (e.g. downloaded with [download_model()] or trained yourself). NULL (default), or a
 #' model missing from the directory: the models included in snowman ([snowman_model_file()]).
-#' @param workers A numeric value representing the number of workers for parallel processing.
+#' @param workers Number of images classified in parallel; at most the cores available to the R
+#' session (`parallelly::availableCores()`) are used.
 #' @param force Logical, if TRUE classification will be run also for images with previously classified.
 #' @return A list of file paths to the classified rasters.
 #' @examples
@@ -125,50 +126,19 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
     
   }
   
-  # --- 1. PORTABLE PARALLEL SETUP (Final, Stable Version) ---
-  # Check if running inside RStudio/RStudio Server (where multicore is unstable)
-  # We use parallelly::supportsMulticore() == FALSE on Linux/Darwin to detect RStudio Server.
-  is_rstudio_env <- parallelly::supportsMulticore() == FALSE && Sys.info()['sysname'] %in% c("Linux", "Darwin")
-  
-  # Determine how many workers are currently running in the active plan.
-  current_plan_workers <- future::nbrOfWorkers()
-  
-  # We only set a new plan if:
-  # 1. The user requested parallelism (workers > 1) AND
-  # 2. No parallel workers are currently active (current_plan_workers <= 1).
-  if (workers > 1 && current_plan_workers <= 1) {
-    
-    # One OpenMP thread per worker and no OpenMP thread binding (see omp_single_thread_env())
+  # --- 1. PARALLEL SETUP ---
+  # Classification is CPU- and memory-bound: at most as many workers as cores. The plan is set for
+  # this call (a running plan with more workers, e.g. from the downloads, is not reused) and the
+  # previous plan is restored at the end.
+  workers <- cpu_workers(workers, "classification")
+  if (workers > 1) {
+    # One OpenMP thread per worker and no OpenMP thread binding (see omp_single_thread_env()); set
+    # before the workers start, as they inherit it
     old_env <- omp_single_thread_env()
     on.exit(restore_env(old_env), add = TRUE)
-    
-    # Store the original plan state (which is currently sequential/idle)
-    # We save this so snowman_cleanup() can restore it later.
-    oplan <- future::plan() 
-    
-    os_type <- Sys.info()['sysname']
-    
-    # Decision: Use multisession for stability in RStudio/Windows, multicore for speed elsewhere.
-    if (os_type == "Windows" || is_rstudio_env) {
-      # USE MULTISESSION (SOCKETS): Stable for RStudio Server and required for Windows.
-      future::plan(future::multisession, workers = workers)
-      message(paste("Setting parallel plan to 'multisession' (Sockets) with", workers, "workers for cross-platform stability."))
-    } else if (os_type %in% c("Linux", "Darwin")) {
-      # USE MULTICORE (FORKING): Fastest and best for pure Linux terminal/HPC batch environments.
-      future::plan(future::multicore, workers = workers)
-      message(paste("Setting parallel plan to 'multicore' (Forking) with", workers, "workers."))
-    }
-    
-    # Note: We rely on the user calling snowman_cleanup() to restore 'oplan'.
-    
-  } else if (workers > 1 && current_plan_workers > 1) {
-    # If a plan is already set with workers, reuse it.
-    message(paste("Reusing existing parallel plan with", current_plan_workers, "workers."))
-  } else {
-    # Default to sequential if workers <= 1.
-    future::plan(future::sequential)
-    # message is optional here, but good for debugging if workers=1.
   }
+  restore_plan <- use_workers(workers)
+  on.exit(restore_plan(), add = TRUE)
   # --- END OF SETUP ---
   
   # Apply the classifying function to each image file in parallel

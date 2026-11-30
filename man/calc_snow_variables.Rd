@@ -21,7 +21,8 @@ calc_snow_variables(
   min_prob = 20,
   min_obs = 20,
   threshold = 0.5,
-  window = 30
+  window = 30,
+  temp_dir = NULL
 )
 }
 \arguments{
@@ -33,8 +34,7 @@ calc_snow_variables(
 \item{base_landsat_dir}{A character string representing the base directory of the imagery: the
 Landsat base directory, or the Sentinel-2 one (\code{base_sentinel2_dir}) for Sentinel-2.}
 
-\item{workers}{A numeric value representing the number of workers for parallel processing.
-Setting workers > 1 (default) enables parallel computing across multiple nodes.}
+\item{workers}{Number of parallel workers (at most the cores available to the R session are used).}
 
 \item{chunk_cells}{Approximate number of pixels processed at a time. Lower values
 reduce memory use (memory scales with chunk_cells x number of images). NULL (default): about
@@ -89,6 +89,9 @@ all years (default 20).}
 
 \item{window}{Half-width in days of the windows around melt-out and onset in which the observations
 are counted (\code{melt_nobs}, \code{ns_nobs}; default 30).}
+
+\item{temp_dir}{Directory for the temporary per-image files. NULL (default): \code{tmp_snowvars} in the
+site folder. On HPC systems the node-local disk (e.g. \code{Sys.getenv("TMPDIR")}) is faster.}
 }
 \value{
 A SpatRaster object containing the snow variables, multi-year averages over all images

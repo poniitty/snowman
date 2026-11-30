@@ -53,8 +53,9 @@
 #' (`snow_days`), melt-out (`melt`) and snow onset (`ns`) (default 0.5).
 #' @param window Half-width in days of the windows around melt-out and onset in which the observations
 #' are counted (`melt_nobs`, `ns_nobs`; default 30).
-#' @param workers A numeric value representing the number of workers for parallel processing. 
-#' Setting workers > 1 (default) enables parallel computing across multiple nodes.
+#' @param workers Number of parallel workers (at most the cores available to the R session are used).
+#' @param temp_dir Directory for the temporary per-image files. NULL (default): `tmp_snowvars` in the
+#' site folder. On HPC systems the node-local disk (e.g. `Sys.getenv("TMPDIR")`) is faster.
 #' @param chunk_cells Approximate number of pixels processed at a time. Lower values
 #' reduce memory use (memory scales with chunk_cells x number of images). NULL (default): about
 #' 40 million / number of images (e.g. 50000 pixels for 800 images), at most 200000.
@@ -130,7 +131,7 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
                                 missing_months = c("low_sun", "all", "none"),
                                 lambdas = 10^seq(-2, 6, by = 0.5), knots = c("pixel", "landscape"),
                                 knot_step = 10, min_images = 50, max_cloud = 0.8, min_prob = 20,
-                                min_obs = 20, threshold = 0.5, window = 30) {
+                                min_obs = 20, threshold = 0.5, window = 30, temp_dir = NULL) {
   method <- match.arg(method)
   knots <- match.arg(knots)
   missing_months <- match.arg(missing_months)
@@ -239,7 +240,8 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
   ########################################################################
   # Write the per-image snow / no-snow probabilities to temporary files,
   # so that all images do not need to be held in memory at once
-  tmp_dir <- file.path(base_landsat_dir, site_name, "tmp_snowvars")
+  tmp_dir <- if (is.null(temp_dir)) file.path(base_landsat_dir, site_name, "tmp_snowvars") else
+    file.path(snowman_temp_dir(temp_dir, NULL), paste0(site_name, "_tmp_snowvars"))
   if (dir.exists(tmp_dir)) unlink(tmp_dir, recursive = TRUE)
   dir.create(tmp_dir, recursive = TRUE)
   on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
@@ -259,7 +261,8 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
   doys <- yday(img_dates)
   years <- year(img_dates)
   
-  # Parallel backend
+  # Parallel backend: CPU-bound, at most as many workers as cores
+  workers <- cpu_workers(workers, "the snow variables")
   os <- Sys.info()["sysname"]
   cl <- NULL
   if (os == "Windows" && workers > 1) {
