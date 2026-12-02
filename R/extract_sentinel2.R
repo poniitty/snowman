@@ -34,8 +34,14 @@
 #' needed to cover the AOI are downloaded, so that an AOI on a tile border is not left half empty. The
 #' cloudiness of the AOI itself is then checked from the downloaded image (`min_clear`).
 #' @param base_sentinel2_dir A character string representing the base directory for Sentinel-2 imagery.
-#' @param workers A numeric value representing the number of workers for parallel processing.
-#' Setting workers > 1 (default) enables parallel computing.
+#' @param workers Number of parallel workers for the downloads. Downloads are network-bound, so more
+#' workers than cores helps (e.g. twice the cores).
+#' @param process_workers Number of workers for checking, mosaicking and the coverages after the
+#' download, which are CPU- and memory-bound. NULL (default): `workers`, but at most the cores
+#' available to the R session (`parallelly::availableCores()`, which respects Slurm allocations).
+#' @param temp_dir Directory for terra's temporary files. NULL (default): `temp_terra` in
+#' `base_sentinel2_dir`. On HPC systems the node-local disk (e.g. `Sys.getenv("TMPDIR")`) is faster
+#' for these short-lived files.
 #' @param data_source A character string representing the data source (currently only option is "rstac").
 #' @param force Logical, if TRUE deletes all previously downloaded imagery and the scene tables.
 #' @param max_retries Attempts per scene within one round (default 5), with waits of about 5, 10, 20, 40 s.
@@ -99,7 +105,9 @@ extract_sentinel2 <- function(aoi,
                             max_per_month = NULL,
                             min_clear = 0.1,
                             bands = "model",
-                            model_file = NULL) {
+                            model_file = NULL,
+                            process_workers = NULL,
+                            temp_dir = NULL) {
 
   # Bands to download: the user's choice, completed with the bands snowman and the model need
   bands <- s2_resolve_bands(bands, model_file)
@@ -132,7 +140,9 @@ extract_sentinel2 <- function(aoi,
       future::plan(future::multicore, workers = workers)
       message(paste("Setting parallel plan to 'multicore' (Forking) with", workers, "workers."))
     }
-    # Note: We rely on the user calling snowman_cleanup() to restore 'oplan'.
+    # the workers started here are stopped when the function exits (idle workers left running
+    # could be reused later for CPU-heavy steps, with more workers than cores)
+    on.exit(future::plan(oplan), add = TRUE)
   } else if (workers > 1 && current_plan_workers > 1) {
     message(paste("Reusing existing parallel plan with", current_plan_workers, "workers."))
   } else {
@@ -200,8 +210,7 @@ extract_sentinel2 <- function(aoi,
   check_single_sensor(file.path(base_sentinel2_dir, site_name), "sentinel2")
   if (!dir.exists(area_sentinel2_dir)) dir.create(area_sentinel2_dir, recursive = TRUE)
 
-  my_temp_dir <- file.path(base_sentinel2_dir, "temp_terra")
-  if(!dir.exists(my_temp_dir)) dir.create(my_temp_dir, recursive = TRUE)
+  my_temp_dir <- snowman_temp_dir(temp_dir, file.path(base_sentinel2_dir, "temp_terra"))
   terra::terraOptions(tempdir = my_temp_dir)
 
   if(force){
@@ -318,6 +327,11 @@ extract_sentinel2 <- function(aoi,
   s2s <- tibble(file = new_files)
   if (!is.null(meta)) s2s <- left_join(s2s, meta[, intersect(meta_cols, names(meta))], by = "file")
   s2s <- parse_s2_files(s2s, site_name)
+
+  # Checking, mosaicking and coverages are CPU- and memory-bound: at most as many workers as cores
+  pw <- cpu_workers(if (is.null(process_workers)) workers else process_workers, "checking the images")
+  restore_plan <- use_workers(pw)
+  on.exit(restore_plan(), add = TRUE, after = FALSE)
 
   # --- 6. CHECK RASTERS (FUTURE APPLY) ---
   # Unreadable images are deleted; they are not recorded as rejected, so they are

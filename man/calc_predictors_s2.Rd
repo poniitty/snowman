@@ -16,7 +16,8 @@ calc_predictors_s2(
   memmax = 4,
   workers = 1,
   median_images = NULL,
-  model_file = NULL
+  model_file = NULL,
+  temp_dir = NULL
 )
 }
 \arguments{
@@ -43,7 +44,8 @@ and the median part are skipped when their files exist.}
 memory limit, so without a limit it can exceed the memory of a Slurm job or RStudio session and
 crash R.}
 
-\item{workers}{Number of parallel workers for the per-scene and per-band steps (default 1). Plan
+\item{workers}{Number of parallel workers for the per-scene and per-band steps (default 1; at most
+the cores available to the R session). Plan
 about 2 GB of memory per worker.}
 
 \item{median_images}{Calculate the monthly median images? NULL (default): only if the model uses
@@ -53,6 +55,10 @@ are calculated anyway, with a message). If no model is found, NULL calculates th
 
 \item{model_file}{The classifier whose needs are checked (see \code{\link[=s2_model_requirements]{s2_model_requirements()}}). NULL
 (default): the model included in snowman.}
+
+\item{temp_dir}{Directory for the temporary files (the masked scenes behind the median images and
+indices, and terra's own temporary files). NULL (default): the predictor folder (and terra's
+setting). On HPC systems the node-local disk (e.g. \code{Sys.getenv("TMPDIR")}) is faster.}
 }
 \value{
 Invisibly, the predictor directory.

@@ -1,14 +1,20 @@
 # snowman (development version)
 
-## Downloads survive a stopped worker
+## Workers and temporary files
 
-* `extract_sentinel2()` and `extract_landsat()`: when a parallel worker is stopped from outside (killed
-  for lack of memory, interrupted), `future_lapply()` gave up on the whole download with a
-  `FutureInterruptError` / `FutureError`, although the per-scene retries catch ordinary download errors.
-  Such a round now counts as failed for its unfinished scenes, the workers are started again and the
-  next retry round continues; scenes already written are recognised at once (EXISTS), so nothing
-  downloaded is lost. (Seen with 16 workers on an 8-core session: four workers stopped one after
-  another and the whole call ended.)
+* Downloads and processing use separate numbers of workers. `workers` sets the downloads (network-bound,
+  more workers than cores helps); the CPU- and memory-bound steps (checking, mosaicking and coverages
+  in `extract_sentinel2()` and `extract_landsat()`, the predictors, classification and snow metrics)
+  use at most the cores available to the R session (`parallelly::availableCores()`, which respects
+  Slurm allocations). New argument `process_workers` in `extract_sentinel2()` and `extract_landsat()`.
+  Earlier, a download plan with e.g. 16 workers on an 8-core session was reused for the processing
+  steps, which could kill workers ("error writing to connection").
+* Workers started by `extract_sentinel2()` and `extract_landsat()` are stopped when the function exits,
+  and `classify_landsat()` sets its own plan instead of reusing a running one, so idle download workers
+  are no longer reused for CPU-heavy steps.
+* New argument `temp_dir` in `extract_sentinel2()`, `extract_landsat()`, `calc_predictors_s2()` and
+  `calc_snow_variables()` for the temporary files, e.g. the node-local disk of an HPC node
+  (`temp_dir = Sys.getenv("TMPDIR")`). The default places them as before.
 
 ## Full AOI coverage of images on tile borders
 

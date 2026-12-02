@@ -178,7 +178,8 @@ Notes for Sentinel-2:
 
 - **Large areas:** split them into tiles (e.g. 20 × 20 km with `sf::st_make_grid()`), run snowman tile by tile and mosaic the results.
 - **One sensor per base directory:** Landsat and Sentinel-2 use the same folder layout and file names, so they must be in separate base directories. snowman stops with a message if they are mixed. `calc_snow_variables()` uses one sensor at a time (argument `sensor`).
-- **Parallel processing:** downloads are network-bound and benefit from more workers than cores (e.g. twice the number of cores). Classification and snow metrics use one core per worker.
+- **Parallel processing:** downloads are network-bound and benefit from more workers than cores (e.g. twice the number of cores). The other steps are CPU- and memory-bound: they use at most the cores available to your session (`parallelly::availableCores()`), whatever `workers` is, and `extract_sentinel2()` / `extract_landsat()` take a separate `process_workers` for the steps after the download.
+- **Temporary files:** `temp_dir` (in `extract_sentinel2()`, `extract_landsat()`, `calc_predictors_s2()` and `calc_snow_variables()`) puts the temporary files elsewhere, e.g. on the node-local disk of an HPC node: `temp_dir = Sys.getenv("TMPDIR")`.
 - **OpenMP thread pinning:** on clusters where it is enabled (e.g. `OMP_PROC_BIND`), snowman starts its workers without it, so they don't end up sharing one core.
 - **Memory:** `terra` judges free memory from the whole node, not from your job's limit. The heavier functions therefore have a `memmax` argument, and `classify_sentinel2()` reads the job's memory limit to choose the number of workers.
 - **Disk space:** the downloaded images can be deleted once classified. The classifications are all that `calc_snow_variables()` needs, besides the predictors.

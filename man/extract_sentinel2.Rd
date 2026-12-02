@@ -26,7 +26,9 @@ extract_sentinel2(
   max_per_month = NULL,
   min_clear = 0.1,
   bands = "model",
-  model_file = NULL
+  model_file = NULL,
+  process_workers = NULL,
+  temp_dir = NULL
 )
 }
 \arguments{
@@ -52,8 +54,8 @@ cloudiness of the AOI itself is then checked from the downloaded image (\code{mi
 
 \item{base_sentinel2_dir}{A character string representing the base directory for Sentinel-2 imagery.}
 
-\item{workers}{A numeric value representing the number of workers for parallel processing.
-Setting workers > 1 (default) enables parallel computing.}
+\item{workers}{Number of parallel workers for the downloads. Downloads are network-bound, so more
+workers than cores helps (e.g. twice the cores).}
 
 \item{data_source}{A character string representing the data source (currently only option is "rstac").}
 
@@ -99,6 +101,14 @@ how many (they are then not classified by \code{\link[=classify_sentinel2]{class
 
 \item{model_file}{The classifier whose bands are checked (\code{.rds}). NULL (default): the model
 included in snowman (\code{\link[=snowman_model_file]{snowman_model_file()}}).}
+
+\item{process_workers}{Number of workers for checking, mosaicking and the coverages after the
+download, which are CPU- and memory-bound. NULL (default): \code{workers}, but at most the cores
+available to the R session (\code{parallelly::availableCores()}, which respects Slurm allocations).}
+
+\item{temp_dir}{Directory for terra's temporary files. NULL (default): \code{temp_terra} in
+\code{base_sentinel2_dir}. On HPC systems the node-local disk (e.g. \code{Sys.getenv("TMPDIR")}) is faster
+for these short-lived files.}
 }
 \value{
 A tibble containing the metadata of all usable Sentinel-2 scenes of the site (the content
