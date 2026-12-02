@@ -1,5 +1,15 @@
 # snowman (development version)
 
+## Downloads survive a stopped worker
+
+* `extract_sentinel2()` and `extract_landsat()`: when a parallel worker is stopped from outside (killed
+  for lack of memory, interrupted), `future_lapply()` gave up on the whole download with a
+  `FutureInterruptError` / `FutureError`, although the per-scene retries catch ordinary download errors.
+  Such a round now counts as failed for its unfinished scenes, the workers are started again and the
+  next retry round continues; scenes already written are recognised at once (EXISTS), so nothing
+  downloaded is lost. (Seen with 16 workers on an 8-core session: four workers stopped one after
+  another and the whole call ended.)
+
 ## Full AOI coverage of images on tile borders
 
 * `extract_sentinel2()` and `extract_landsat()` judge the catalogue cloud cover (`minclouds`) per
