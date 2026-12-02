@@ -97,11 +97,21 @@ known_groups <- function(image_dir, final_csv, rejected_csv, sensor) {
 # rounds after a pause (throttling is usually temporary). FUN returns a one-row
 # tibble (file, status, attempts, message) per feature. Scenes with a damaged band
 # on the server (status BROKEN) are not retried in further rounds.
+# A worker that is stopped from outside (killed for memory, interrupted) is not an
+# error that FUN can catch: future_lapply() then gives up on the whole round. Such a
+# round counts as failed for all its scenes, the workers are restarted and the next
+# round tries them again; scenes already written return EXISTS at once, so nothing
+# downloaded is lost. `file_fun` (feature -> file name) names the scenes of a failed
+# round in the result.
 download_rounds <- function(features, FUN, fun_args, retry_rounds = 2, retry_wait = 60,
-                            packages = c("sf", "terra", "stringr", "rstac")) {
+                            packages = c("sf", "terra", "stringr", "rstac"), file_fun = NULL) {
   empty <- dplyr::tibble(file = character(0), status = character(0), attempts = integer(0),
                          message = character(0), round = integer(0))
   if (!length(features)) return(empty)
+  name_of <- function(i) {
+    if (is.null(file_fun)) return(NA_character_)
+    tryCatch(as.character(file_fun(features[[i]])), error = function(e) NA_character_)
+  }
   out <- list()
   todo <- seq_along(features)
   for (round in 0:retry_rounds) {
@@ -111,18 +121,39 @@ download_rounds <- function(features, FUN, fun_args, retry_rounds = 2, retry_wai
               " s before retry round ", round, " of ", retry_rounds)
       Sys.sleep(retry_wait * round)
     }
-    res <- do.call(future.apply::future_lapply,
-                   c(list(X = features[todo], FUN = FUN), fun_args,
-                     list(future.packages = packages, future.seed = TRUE,
-                          future.scheduling = if (length(todo) > 20) 10 else 1)))
-    res <- dplyr::bind_rows(res)
+    res <- tryCatch(
+      do.call(future.apply::future_lapply,
+              c(list(X = features[todo], FUN = FUN), fun_args,
+                list(future.packages = packages, future.seed = TRUE,
+                     future.scheduling = if (length(todo) > 20) 10 else 1))),
+      FutureInterruptError = function(e) e, FutureError = function(e) e)
+    if (inherits(res, c("FutureInterruptError", "FutureError"))) {
+      msg <- strsplit(conditionMessage(res), "\n")[[1]][1]
+      message("A parallel worker stopped (", substr(msg, 1, 200), "); the unfinished scenes of this round ",
+              "are tried again", if (round < retry_rounds) " in the next round" else " on the next run",
+              " (downloaded scenes are kept). Fewer workers use less memory.")
+      # new workers for the current plan (a dead worker is not replaced otherwise): switch to
+      # sequential, which stops the old ones, and set the same plan again
+      cur <- future::plan("list")
+      try({
+        future::plan(future::sequential)
+        future::plan(cur)
+      }, silent = TRUE)
+      res <- dplyr::tibble(file = vapply(todo, name_of, character(1)), status = "ERROR",
+                           attempts = 0L, message = substr(paste("worker stopped:", msg), 1, 500))
+    } else {
+      res <- dplyr::bind_rows(res)
+    }
     res$round <- round
+    res$feature <- todo
     out[[length(out) + 1]] <- res
     todo <- todo[res$status == "ERROR"]
   }
   res <- dplyr::bind_rows(out)
-  # one row per scene: its last attempt
-  res %>% dplyr::group_by(file) %>% dplyr::slice_tail(n = 1) %>% dplyr::ungroup()
+  # one row per scene: its last attempt (by feature, as a failed round may not know the file names)
+  res <- res %>% dplyr::group_by(feature) %>% dplyr::slice_tail(n = 1) %>% dplyr::ungroup()
+  res$feature <- NULL
+  res
 }
 
 # Internal: append the outcome of this run's downloads to <image_dir>/download_log.csv

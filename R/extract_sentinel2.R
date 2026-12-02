@@ -828,7 +828,7 @@ process_features_in_parallel_s2 <- function(it_obj, area_sentinel2_dir, aoi, wor
                   list(area_sentinel2_dir = area_sentinel2_dir, aoi = aoi, exte = exte_vals, reso = reso_val,
                        max_retries = max_retries, http_retries = http_retries,
                        http_retry_delay = http_retry_delay, band_key = bands),
-                  retry_rounds = retry_rounds, retry_wait = retry_wait)
+                  retry_rounds = retry_rounds, retry_wait = retry_wait, file_fun = s2_item_file)
 }
 
 #' Internal Function: Single Sentinel-2 Feature Extraction with Retry Logic
