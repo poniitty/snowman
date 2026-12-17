@@ -1,5 +1,10 @@
 # snowman (development version)
 
+## Snow variables written to disk
+
+* `calc_snow_variables()` writes its result to `<base_landsat_dir>/<site_name>/snow_variables.tif`,
+  where ruska and kinos read it, so it no longer has to be saved by hand.
+
 ## Workers and temporary files
 
 * Downloads and processing use separate numbers of workers. `workers` sets the downloads (network-bound,

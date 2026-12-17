@@ -99,14 +99,15 @@ snow_vars <- calc_snow_variables(image_df,
                                  workers = n_workers)
 ```
 
-At least 50 images with less than 80% cloud are needed (both adjustable, see below).
+At least 50 images with less than 80% cloud are needed (both adjustable, see below). The result is also written to `snow_variables.tif` in the site folder, where ruska and kinos read it.
 
-### 5. Look at and save the results
+### 5. Look at the results
 
 ```r
 plot(snow_vars$scd, col = rev(topo.colors(100)), main = "Snow cover duration, Mount Olympus 2020-2024")
 
-writeRaster(snow_vars, file.path(base_landsat_path, site, "snow_variables.tif"), datatype = "FLT4S")
+# later, e.g. in a new R session
+snow_vars <- rast(file.path(base_landsat_path, site, "snow_variables.tif"))
 ```
 
 ![](images/snow_vars_plot.png)

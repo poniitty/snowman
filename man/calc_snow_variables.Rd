@@ -94,7 +94,9 @@ are counted (\code{melt_nobs}, \code{ns_nobs}; default 30).}
 site folder. On HPC systems the node-local disk (e.g. \code{Sys.getenv("TMPDIR")}) is faster.}
 }
 \value{
-A SpatRaster object containing the snow variables, multi-year averages over all images
+A SpatRaster object containing the snow variables (also written to
+\verb{<base_landsat_dir>/<site_name>/snow_variables.tif}, where e.g. the ruska and kinos packages read
+it; an existing file is replaced), multi-year averages over all images
 (days of year): \code{nobs} (observation days), \code{nyears}, \code{gamr2} (deviance explained), \code{max_snow_doy},
 \code{min_snow_doy}, \code{max_snow_prop}, \code{min_snow_prop} (30-day moving mean of the fitted curve),
 \code{scd_raw} (weighted snow share of the observations x 365), \code{snow_days} (days with fitted
@@ -168,8 +170,6 @@ snow_vars <- calc_snow_variables(image_df,
 plot(snow_vars$scd, col = rev(topo.colors(100)), 
      main = "Snow cover duration in Sierra Nevada")
 
-# Save the resulting snow maps as GeoTiffs
-writeRaster(snow_vars, paste0(base_landsat_path, "/", site, "/", "snow_variables.tif"), 
-            datatype = "FLT4S")
+# The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 }
 }

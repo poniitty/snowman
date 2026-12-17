@@ -59,7 +59,9 @@
 #' @param chunk_cells Approximate number of pixels processed at a time. Lower values
 #' reduce memory use (memory scales with chunk_cells x number of images). NULL (default): about
 #' 40 million / number of images (e.g. 50000 pixels for 800 images), at most 200000.
-#' @return A SpatRaster object containing the snow variables, multi-year averages over all images
+#' @return A SpatRaster object containing the snow variables (also written to
+#' `<base_landsat_dir>/<site_name>/snow_variables.tif`, where e.g. the ruska and kinos packages read
+#' it; an existing file is replaced), multi-year averages over all images
 #' (days of year): `nobs` (observation days), `nyears`, `gamr2` (deviance explained), `max_snow_doy`,
 #' `min_snow_doy`, `max_snow_prop`, `min_snow_prop` (30-day moving mean of the fitted curve),
 #' `scd_raw` (weighted snow share of the observations x 365), `snow_days` (days with fitted
@@ -120,9 +122,7 @@
 #' plot(snow_vars$scd, col = rev(topo.colors(100)), 
 #'      main = "Snow cover duration in Sierra Nevada")
 #' 
-#' # Save the resulting snow maps as GeoTiffs
-#' writeRaster(snow_vars, paste0(base_landsat_path, "/", site, "/", "snow_variables.tif"), 
-#'             datatype = "FLT4S")
+#' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 #' }
 #' @export
 #' @import dplyr sf terra lubridate stringr parallel tibble mgcv purrr tidyr zoo
@@ -393,7 +393,17 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
             missing_months = missing_months,
             pseudo_snow_months = if (is.null(extradf)) "" else paste(unique(extradf$month), collapse = ","))
   try(terra::metags(rs) <- tags, silent = TRUE)
-  
+
+  # write to the site folder, where ruska and kinos read it (via a temporary file, so an interrupted
+  # write leaves no broken file)
+  out_file <- file.path(base_landsat_dir, site_name, "snow_variables.tif")
+  tmp <- sub("\\.tif$", ".part.tif", out_file)
+  terra::writeRaster(rs, tmp, overwrite = TRUE, datatype = "FLT4S",
+                     gdal = c("COMPRESS=DEFLATE", "PREDICTOR=3"))
+  if (file.exists(out_file)) unlink(out_file)
+  file.rename(tmp, out_file)
+  message("Snow variables written to ", out_file)
+
   return(rs)
 }
 

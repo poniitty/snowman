@@ -55,9 +55,7 @@
 #' plot(snow_vars$scd, col = rev(topo.colors(100)), 
 #'      main = "Snow cover duration in Sierra Nevada")
 #' 
-#' # Save the resulting snow maps as GeoTiffs
-#' writeRaster(snow_vars, paste0(base_landsat_path, "/", site, "/", "snow_variables.tif"), 
-#'             datatype = "FLT4S")
+#' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 #' }
 #' @export
 #' @import rstac dplyr sf terra lubridate stringr parallel tibble readr
