@@ -1,5 +1,18 @@
 # snowman (development version)
 
+## Geolocation of Landsat TM scenes
+
+* New `locate_landsat()`, run between `extract_landsat()` and `calc_predictors()`: checks every Landsat
+  4-5 TM scene against the terrain shading of the DEM at its sun position, the lakes of ESA WorldCover
+  and same-season Tier 1 ETM+/OLI scenes, over shifts up to a third of the area's width (FFT masked
+  cross-correlation of high-pass filtered images). Confirmed displaced scenes that are a pure shift are
+  downloaded again at their true place; Tier 2 scenes that match nowhere are dropped (images moved to
+  `imagery/geolocation_rejected/`, recorded in `lss_rejected.csv`). On the 8 km Kilpisjarvi test window:
+  38 of 387 TM scenes relocated (up to 2.7 km), 36 dropped; the offsets agree within 2 px with those of
+  kinos for all 28 scenes that kinos also shifted.
+* New `calc_static_predictors()` (Copernicus DEM, slope, ESA WorldCover), which `locate_landsat()` needs;
+  `calc_predictors()` calls it when the static layers are missing.
+
 * `classify_landsat()` and `classify_sentinel2()` return the file names of the classified images
   invisibly and print only a count.
 

@@ -14,7 +14,9 @@ Everything runs locally, on a laptop or an HPC system. The imagery is read from 
 | Step | Landsat | Sentinel-2 | What it does |
 | --- | --- | --- | --- |
 | 1. Download | `extract_landsat()` | `extract_sentinel2()` | Finds and downloads the images of your area and period, checks them, and drops nearly empty or fully cloudy ones |
-| 2. Predictors | `calc_predictors()` | `calc_predictors_s2()` | Elevation, slope, ESA WorldCover water fraction, monthly median images and median spectral indices for your area |
+| 2a. Static layers | `calc_static_predictors()` | (in `calc_predictors_s2()`) | Copernicus GLO-30 elevation, slope and ESA WorldCover land cover and water fraction for your area |
+| 2b. Geolocation | `locate_landsat()` | (not needed) | Checks every Landsat 4-5 TM scene against the terrain, the lakes and other sensors' scenes; downloads displaced scenes again at their true place and drops Tier 2 scenes that match nowhere |
+| 2c. Predictors | `calc_predictors()` | `calc_predictors_s2()` | Monthly median images and median spectral indices for your area (and the static layers, if missing) |
 | 3. Classify | `classify_landsat()` | `classify_sentinel2()` | Classifies every pixel of every image with the pretrained gradient-boosted classifiers, and writes the class and class probabilities |
 | 4. Snow metrics | `calc_snow_variables()` | `calc_snow_variables()` | Fits a seasonal snow curve to each pixel's observations from all years and derives the snow phenology metrics |
 
@@ -73,11 +75,26 @@ The function can be re-run at any time, for example with a later `end_date`: it 
 image_df <- search_image_df(site_name = site, base_landsat_dir = base_landsat_path)
 ```
 
-### 2. Calculate the predictors
+### 2. Static layers, geolocation, predictors
 
 ```r
+calc_static_predictors(image_df, site_name = site, base_landsat_dir = base_landsat_path)
+image_df <- locate_landsat(image_df, site_name = site, base_landsat_dir = base_landsat_path, workers = n_workers)
 calc_predictors(image_df, site_name = site, base_landsat_dir = base_landsat_path)
 ```
+
+Some Landsat 4-5 TM scenes, mostly Tier 2, are not where their georeference says: in the test areas
+up to 2.2 km off, and some show another place entirely. `locate_landsat()` compares every TM scene
+with three references of reliable geolocation: the terrain shading of the DEM at the scene's sun
+position, the lakes of ESA WorldCover, and same-season Tier 1 scenes of the other sensors (ETM+, OLI).
+It searches shifts up to a third of the area's width in every direction at once (FFT cross-correlation).
+A displaced scene whose offset two references confirm, and which is a pure shift in all four quarters
+of the area, is downloaded again so that its content lands on its true place and fills the area.
+Tier 2 scenes that the references should recognise but match nowhere (another place, garbled, or
+cloud and haze that the QA band missed) are dropped (moved to `imagery/geolocation_rejected/`). Scenes that cannot be checked (cloudy; flat, snow-covered and
+lake-poor) are kept. The result is in the `geo_status` column of `lss_final.csv` and in
+`geolocation_landsat.csv`. Errors of a few pixels, in any sensor, are left to the packages that use
+the classifications (kinos, ruska).
 
 ### 3. Classify the imagery
 

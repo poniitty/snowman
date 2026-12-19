@@ -259,6 +259,11 @@ closed_acquisitions <- function(image_dir, final_csv, rejected_csv, acq_of, fill
     suppressWarnings(as.numeric(fin$fill_proportion))[match(files, fin$file)]
   } else rep(NA_real_, length(files))
   open <- files %in% on_disk & !files %in% rej$file & !is.na(fill) & fill >= fill_tol
+  # relocated by locate_landsat(): its rows were downloaded at the offset; new rows at the nominal place
+  # must not be mosaicked with it
+  if (!is.null(fin) && "geo_status" %in% names(fin)) {
+    open <- open & !files %in% fin$file[fin$geo_status %in% "relocated"]
+  }
   a <- acq_of(files)
   unique(stats::na.omit(a[!open]))
 }

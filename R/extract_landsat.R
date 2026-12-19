@@ -580,10 +580,10 @@ aoi_grid_extent <- function(aoi, epsg, reso, origin) {
 #' classification). The image is written under a temporary name and renamed only
 #' after it has been read back, so an interrupted run never leaves a partial image
 #' that would count as downloaded. Returns a one-row tibble
-#' (file, status = SUCCESS / EXISTS / ERROR / BROKEN, attempts, message).
+#' (file, status = SUCCESS / EXISTS / ERROR / BROKEN, attempts, message). `offset`: see locate_landsat().
 #' @noRd
 process_feature <- function(ft, area_landsat_dir, aoi, exte, reso,
-                            max_retries = 5, http_retries = 10, http_retry_delay = 5) {
+                            max_retries = 5, http_retries = 10, http_retry_delay = 5, offset = c(0, 0)) {
 
   # self-contained for parallel workers
   make_vsicurl_url <- function(base_url) {
@@ -629,7 +629,9 @@ process_feature <- function(ft, area_landsat_dir, aoi, exte, reso,
       r_remote <- terra::rast(r_list)       # all Landsat bands share the 30 m grid
 
       # Alignment Step: Use Numeric Template to force exact Grid
-      template <- terra::rast(extent = terra::ext(exte), resolution = reso, crs = sf::st_crs(aoi)$wkt)
+      # `offset` (map units, x east, y north): a scene whose content is displaced is read where the content
+      # of the area lies, and then given the area's own grid (see locate_landsat())
+      template <- terra::rast(extent = terra::ext(exte + rep(offset, each = 2)), resolution = reso, crs = sf::st_crs(aoi)$wkt)
 
       # Cut the scene with the template's extent plus 2 pixels, snapped outward. (Cutting with the
       # AOI let crop() snap to the nearest pixel edge, which dropped the template's outermost row or
@@ -638,6 +640,7 @@ process_feature <- function(ft, area_landsat_dir, aoi, exte, reso,
                                        terra::crs(r_remote))) + 2 * reso
       r_cropped <- terra::crop(r_remote, cut_ext, snap = "out")
       r_final <- terra::project(r_cropped, template, method = "near")
+      if (any(offset != 0)) terra::ext(r_final) <- terra::ext(exte)
 
       # Metadata formatting
       names(r_final) <- sapply(str_split(names(r_final), "_"), function(x) paste(x[8:9], collapse = "_"))

@@ -1,85 +1,21 @@
-#' Calculate Predictors for Landsat Imagery
+#' Static Predictors: DEM, Slope and Land Cover
 #'
-#' This function calculates various predictors from Landsat imagery and other data sources.
-#' It processes the input image data frame, downloads necessary data, and computes several
-#' predictors such as DEM variables, median Landsat images, and median indices.
+#' Downloads the Copernicus GLO-30 DEM and ESA WorldCover 2021 for the site and writes, on the grid of
+#' the images, into `<base_landsat_dir>/<site_name>/predictors`: `COPDEM.tif`, `slope.tif`, `ESALC.tif`
+#' and `ESAW.tif` (water proportion of 30 m pixels). These layers do not depend on the images, so
+#' [locate_landsat()] can use them to check the geolocation of the scenes before [calc_predictors()]
+#' makes the median images. [calc_predictors()] calls this function itself when the layers are missing.
 #'
-#' @param image_df A tibble, the output from the `extract_landsat` or `search_image_df` functions.
-#' @param site_name A character string representing the name of the site.
-#' @param base_landsat_dir A character string representing the base directory for Landsat imagery.
-#' @param data_source A character string representing the data source (default is "rstac").
-#' @return Raster files written to disk.
-#' @examples
-#' \dontrun{
-#' # The full workflow
-#' library(snowman)
-#' library(terra)
-#' 
-#' # Set the number of cores
-#' n_workers <- 4
-#' 
-#' # Replace with your own path where all data will be downloaded
-#' base_landsat_path <- "C:/MyTemp/RS/"
-#' 
-#' site <- "Sierra_nevada" # Name of the AOI
-#' aoi_point <- list(lon = -3.311665, lat = 37.053188) # center point of AOI
-#' 
-#' # Download Landsat-8 imagery
-#' image_df <- extract_landsat(aoi = aoi_point,
-#'                             site_name = site,
-#'                             base_landsat_dir = base_landsat_path,
-#'                             sats = "LC08",
-#'                             workers = n_workers)
-#' 
-#' # Calculate other geospatial information for the classifier
-#' calc_predictors(image_df, site_name = site, base_landsat_dir = base_landsat_path)
-#' 
-#' # Download pretrained Random forest classifier
-#' download_model(model_names = "LC08",
-#'                model_dir = base_landsat_path)
-#' 
-#' # Run the classification across imagery
-#' lss <- classify_landsat(image_df, 
-#'                         site_name = site, 
-#'                         base_landsat_dir = base_landsat_path, 
-#'                         model_dir = base_landsat_path, 
-#'                         workers = n_workers)
-#' 
-#' # Calculate snow variables over the AOI based on the classified imagery
-#' snow_vars <- calc_snow_variables(image_df, 
-#'                                  site_name = site, 
-#'                                  base_landsat_dir = base_landsat_path, 
-#'                                  workers = n_workers)
-#' 
-#' # Plot one of the resulting layers
-#' plot(snow_vars$scd, col = rev(topo.colors(100)), 
-#'      main = "Snow cover duration in Sierra Nevada")
-#' 
-#' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
-#' }
+#' @inheritParams calc_predictors
+#' @return The predictor folder, invisibly.
 #' @export
-#' @import rstac dplyr sf terra lubridate stringr parallel tibble readr
-calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source = "rstac") {
+calc_static_predictors <- function(image_df, site_name, base_landsat_dir) {
   check_single_sensor(file.path(base_landsat_dir, site_name), "landsat")
-  # Create the predictor directory if it does not exist
   predictor_dir <- paste0(base_landsat_dir, "/", site_name, "/predictors")
-  if (!dir.exists(predictor_dir)) {
-    dir.create(predictor_dir)
-  }
-  
-  # Read the first raster file to get the EPSG code
+  if (!dir.exists(predictor_dir)) dir.create(predictor_dir)
   r <- terra::rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", image_df$file[1]))
-  epsg <- sf::st_crs(r)$epsg
-  
-  # Create an area of interest (AOI) buffer
-  aoi <- sf::st_bbox(r) %>%
-    sf::st_as_sfc() %>%
-    sf::st_buffer(100) %>%
-    sf::st_bbox() %>%
-    sf::st_as_sfc() %>%
-    sf::st_as_sf()
-  
-  if (data_source == "rstac") {
+  aoi <- sf::st_bbox(r) %>% sf::st_as_sfc() %>% sf::st_buffer(100) %>% sf::st_bbox() %>% sf::st_as_sfc() %>% sf::st_as_sf()
+  {
     # Copernicus GLO-30 DEM (earlier versions: ALOS World 3D DSM)
     s_obj <- stac("https://planetarycomputer.microsoft.com/api/stac/v1/")
     dem <- download_dem30(as.numeric(st_bbox(aoi)), st_crs(aoi)$wkt, predictor_dir)
@@ -174,6 +110,101 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
   }
   
   
+  invisible(predictor_dir)
+}
+
+# Internal: are the static predictors there? (Sites of earlier versions with only ALOSDEM.tif get the
+# Copernicus DEM, and the other static layers again, the next time calc_predictors() runs.)
+static_predictors_ready <- function(predictor_dir) {
+  all(file.exists(file.path(predictor_dir, c("COPDEM.tif", "slope.tif", "ESALC.tif", "ESAW.tif"))))
+}
+
+#' Calculate Predictors for Landsat Imagery
+#'
+#' This function calculates various predictors from Landsat imagery and other data sources.
+#' It processes the input image data frame, downloads necessary data, and computes several
+#' predictors such as DEM variables, median Landsat images, and median indices.
+#'
+#' @param image_df A tibble, the output from the `extract_landsat` or `search_image_df` functions.
+#' @param site_name A character string representing the name of the site.
+#' @param base_landsat_dir A character string representing the base directory for Landsat imagery.
+#' @param data_source A character string representing the data source (default is "rstac").
+#' @return Raster files written to disk.
+#' @examples
+#' \dontrun{
+#' # The full workflow
+#' library(snowman)
+#' library(terra)
+#' 
+#' # Set the number of cores
+#' n_workers <- 4
+#' 
+#' # Replace with your own path where all data will be downloaded
+#' base_landsat_path <- "C:/MyTemp/RS/"
+#' 
+#' site <- "Sierra_nevada" # Name of the AOI
+#' aoi_point <- list(lon = -3.311665, lat = 37.053188) # center point of AOI
+#' 
+#' # Download Landsat-8 imagery
+#' image_df <- extract_landsat(aoi = aoi_point,
+#'                             site_name = site,
+#'                             base_landsat_dir = base_landsat_path,
+#'                             sats = "LC08",
+#'                             workers = n_workers)
+#' 
+#' # Calculate other geospatial information for the classifier
+#' calc_predictors(image_df, site_name = site, base_landsat_dir = base_landsat_path)
+#' 
+#' # Download pretrained Random forest classifier
+#' download_model(model_names = "LC08",
+#'                model_dir = base_landsat_path)
+#' 
+#' # Run the classification across imagery
+#' lss <- classify_landsat(image_df, 
+#'                         site_name = site, 
+#'                         base_landsat_dir = base_landsat_path, 
+#'                         model_dir = base_landsat_path, 
+#'                         workers = n_workers)
+#' 
+#' # Calculate snow variables over the AOI based on the classified imagery
+#' snow_vars <- calc_snow_variables(image_df, 
+#'                                  site_name = site, 
+#'                                  base_landsat_dir = base_landsat_path, 
+#'                                  workers = n_workers)
+#' 
+#' # Plot one of the resulting layers
+#' plot(snow_vars$scd, col = rev(topo.colors(100)), 
+#'      main = "Snow cover duration in Sierra Nevada")
+#' 
+#' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
+#' }
+#' @export
+#' @import rstac dplyr sf terra lubridate stringr parallel tibble readr
+calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source = "rstac") {
+  check_single_sensor(file.path(base_landsat_dir, site_name), "landsat")
+  # Create the predictor directory if it does not exist
+  predictor_dir <- paste0(base_landsat_dir, "/", site_name, "/predictors")
+  if (!dir.exists(predictor_dir)) {
+    dir.create(predictor_dir)
+  }
+  
+  # Read the first raster file to get the EPSG code
+  r <- terra::rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", image_df$file[1]))
+  epsg <- sf::st_crs(r)$epsg
+  
+  # Create an area of interest (AOI) buffer
+  aoi <- sf::st_bbox(r) %>%
+    sf::st_as_sfc() %>%
+    sf::st_buffer(100) %>%
+    sf::st_bbox() %>%
+    sf::st_as_sfc() %>%
+    sf::st_as_sf()
+  
+  # Static layers (DEM, slope, ESA WorldCover), unless calc_static_predictors() has made them already
+  if (data_source == "rstac" && !static_predictors_ready(predictor_dir)) {
+    calc_static_predictors(image_df, site_name, base_landsat_dir)
+  }
+
   # Median Landsat Images
   if (nrow(image_df) > 0) {
     imagedf2 <- image_df %>%
