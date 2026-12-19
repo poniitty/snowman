@@ -1,5 +1,14 @@
 # snowman (development version)
 
+## Mosaicking without memory growth
+
+* `extract_landsat()` mosaics the WRS rows of an acquisition straight from their files to a temporary
+  file that then replaces the first row's image. The earlier code made in-memory copies of every image
+  (`r[r == 0] <- NA`); R does not see terra's memory, so the session grew by about 20 MB per mosaic of
+  a 16 km area (test: 60 mosaics, 0.2 -> 2.0 GB) and could run out of memory over hundreds of
+  acquisitions. Now memory stays flat (0.3 GB), the step is about 2.5 times faster and the images are
+  identical. `extract_sentinel2()` frees each in-memory mosaic at once.
+
 ## Downloads survive a dead worker
 
 * Downloads run in batches of four scenes per worker, with a progress message after each batch

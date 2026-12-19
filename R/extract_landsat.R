@@ -264,25 +264,26 @@ extract_landsat <- function(aoi,
     lss <- lss %>% filter(!file %in% img_remove)
   }
 
-  # --- 7. MOSAICKING (Sequential due to I/O intensity) ---
+  # --- 7. MOSAICKING (sequential: I/O-bound) ---
+  # The WRS rows of one acquisition are mosaicked straight from their files to a temporary file, which
+  # then replaces the first row's image. Nothing is held in memory: the earlier version made in-memory
+  # copies of every image (r[r == 0] <- NA, which the NA flag 0 of the images makes unnecessary), and R
+  # does not see the memory of terra objects, so over hundreds of acquisitions the session grew by tens
+  # of MB per mosaic until it ran out of memory.
   lss_d <- lss %>% group_by(date, satid, path) %>% count %>% filter(n > 1) %>% ungroup()
   if (nrow(lss_d) > 0) {
+    message("Mosaicking the WRS rows of ", nrow(lss_d), " acquisition(s)")
     for (ii in seq_len(nrow(lss_d))) {
-      lss_dd <- lss_d %>% slice(ii)
-      lss_dd <- right_join(lss, lss_dd, by = join_by(satid, path, date))
-
-      rs <- lapply(lss_dd$file, function(x) {
-        r <- rast(file.path(area_landsat_dir, x))
-        r[r == 0] <- NA
-        return(r)
-      })
-
-      rs <- sprc(rs)
-      rs <- mosaic(rs) %>% round()
-      writeRaster(rs, file.path(area_landsat_dir, lss_dd$file[[1]]),
-                  overwrite = TRUE, datatype = "INT2U")
+      lss_dd <- right_join(lss, lss_d %>% slice(ii), by = join_by(satid, path, date))
+      out_file <- file.path(area_landsat_dir, lss_dd$file[[1]])
+      tmp_file <- paste0(out_file, ".part")
+      terra::mosaic(terra::sprc(lapply(file.path(area_landsat_dir, lss_dd$file), terra::rast)), fun = "mean",
+                    filename = tmp_file, overwrite = TRUE,
+                    wopt = list(filetype = "GTiff", datatype = "INT2U", NAflag = 0))
+      if (!file.rename(tmp_file, out_file)) stop("could not replace ", out_file)
       unlink(file.path(area_landsat_dir, lss_dd$file[2:nrow(lss_dd)]))
       lss <- lss %>% filter(!file %in% lss_dd$file[2:nrow(lss_dd)])
+      if (ii %% 50 == 0) gc(verbose = FALSE)
     }
   }
 

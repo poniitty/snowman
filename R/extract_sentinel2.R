@@ -384,6 +384,7 @@ extract_sentinel2 <- function(aoi,
       unlink(file.path(area_sentinel2_dir, fs[-1]))
       merged_log[[k]] <- tibble(file = fs[-1], merged_into = fs[1])
       s2s <- s2s %>% filter(!file %in% fs[-1])
+      rm(rs); gc(verbose = FALSE)     # R does not see terra's memory: free the in-memory mosaic now
     }
     merged_log <- bind_rows(merged_log)
     mfile <- file.path(area_sentinel2_dir, "s2s_merged.csv")
