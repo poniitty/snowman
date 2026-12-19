@@ -12,7 +12,7 @@
 #' @param workers Number of images classified in parallel; at most the cores available to the R
 #' session (`parallelly::availableCores()`) are used.
 #' @param force Logical, if TRUE classification will be run also for images with previously classified.
-#' @return A list of file paths to the classified rasters.
+#' @return Invisibly, the file names of the classified images (a count is printed as a message).
 #' @examples
 #' \dontrun{
 #' # The full workflow
@@ -120,7 +120,7 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
       )}
     )
     
-    return(summarise_classifications(lss))
+    return(invisible(summarise_classifications(lss)))
     
   }
   
@@ -159,7 +159,7 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
     future.scheduling = 10
   )
   
-  return(summarise_classifications(lss))
+  return(invisible(summarise_classifications(lss)))
 }
 
 # Internal wrapper: an error in one image does not stop the whole run.
@@ -184,7 +184,9 @@ summarise_classifications <- function(lss) {
             call. = FALSE)
   }
   ok <- vapply(lss, function(x) isTRUE(x$ok), logical(1))
-  unlist(lapply(lss[ok], `[[`, "file"))
+  message(sum(ok), " of ", length(lss), " image(s) classified (or already classified)")
+  # returned invisibly: printing hundreds of file names to the console helps nobody
+  invisible(unlist(lapply(lss[ok], `[[`, "file")))
 }
 
 # Internal Function to Classify a Single Landsat Image

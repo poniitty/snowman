@@ -30,7 +30,7 @@ session (\code{parallelly::availableCores()}) are used.}
 \item{force}{Logical, if TRUE classification will be run also for images with previously classified.}
 }
 \value{
-A list of file paths to the classified rasters.
+Invisibly, the file names of the classified images (a count is printed as a message).
 }
 \description{
 This function classifies Landsat imagery using pretrained models. It processes the input image data frame,

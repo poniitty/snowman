@@ -1,5 +1,8 @@
 # snowman (development version)
 
+* `classify_landsat()` and `classify_sentinel2()` return the file names of the classified images
+  invisibly and print only a count.
+
 ## Copernicus DEM
 
 * The DEM is now the Copernicus GLO-30 DEM (`cop-dem-glo-30` on the Planetary Computer), written as
