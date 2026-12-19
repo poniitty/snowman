@@ -1,5 +1,14 @@
 # snowman (development version)
 
+## Downloads survive a dead worker
+
+* Downloads run in batches of four scenes per worker, with a progress message after each batch
+  (scenes done, minutes left). A worker that dies now loses only its batch, not the whole round: the
+  workers are restarted explicitly with the same number of workers (the restart is reported, and the
+  run goes on sequentially if they cannot be started), and the round continues. After three lost
+  batches in a row the run halves the workers. Before, a dead worker failed every scene of the round,
+  and a failed restart could leave the retry rounds running silently on one process.
+
 ## Snow variables written to disk
 
 * `calc_snow_variables()` writes its result to `<base_landsat_dir>/<site_name>/snow_variables.tif`,

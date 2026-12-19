@@ -97,14 +97,18 @@ known_groups <- function(image_dir, final_csv, rejected_csv, sensor) {
 # rounds after a pause (throttling is usually temporary). FUN returns a one-row
 # tibble (file, status, attempts, message) per feature. Scenes with a damaged band
 # on the server (status BROKEN) are not retried in further rounds.
-# A worker that is stopped from outside (killed for memory, interrupted) is not an
-# error that FUN can catch: future_lapply() then gives up on the whole round. Such a
-# round counts as failed for all its scenes, the workers are restarted and the next
-# round tries them again; scenes already written return EXISTS at once, so nothing
-# downloaded is lost. `file_fun` (feature -> file name) names the scenes of a failed
-# round in the result.
+#
+# Each round runs in batches of a few scenes per worker, with a progress message per batch. A worker
+# that dies (a crash in GDAL/curl, killed from outside, a lost socket) is not an error that FUN can
+# catch: future_lapply() then gives up on its whole call. With batches only that batch is lost: its
+# scenes count as failed for this round, the workers are restarted (explicitly, with the same number
+# of workers, and the restart is reported) and the round goes on with the next batch. Scenes already
+# written return EXISTS at once in a later round, so nothing downloaded is lost. After
+# `max_worker_failures` lost batches in a row the rest of the run goes on with half the workers.
+# `file_fun` (feature -> file name) names the scenes of a lost batch in the result.
 download_rounds <- function(features, FUN, fun_args, retry_rounds = 2, retry_wait = 60,
-                            packages = c("sf", "terra", "stringr", "rstac"), file_fun = NULL) {
+                            packages = c("sf", "terra", "stringr", "rstac"), file_fun = NULL,
+                            per_worker = 4, max_worker_failures = 3) {
   empty <- dplyr::tibble(file = character(0), status = character(0), attempts = integer(0),
                          message = character(0), round = integer(0))
   if (!length(features)) return(empty)
@@ -112,8 +116,29 @@ download_rounds <- function(features, FUN, fun_args, retry_rounds = 2, retry_wai
     if (is.null(file_fun)) return(NA_character_)
     tryCatch(as.character(file_fun(features[[i]])), error = function(e) NA_character_)
   }
+  n_workers <- future::nbrOfWorkers()
+  restart_workers <- function(n) {
+    ok <- tryCatch({
+      future::plan(future::sequential)                # stops the old workers
+      if (n > 1) start_parallel_plan(n)
+      TRUE
+    }, error = function(e) { message("  could not restart the workers: ", conditionMessage(e)); FALSE })
+    if (!ok || future::nbrOfWorkers() < n) {
+      message("  continuing sequentially")
+      future::plan(future::sequential); n <- 1L
+    } else message("  restarted ", n, " worker(s)")
+    n
+  }
+  run_batch <- function(idx) {
+    tryCatch(
+      dplyr::bind_rows(do.call(future.apply::future_lapply,
+                               c(list(X = features[idx], FUN = FUN), fun_args,
+                                 list(future.packages = packages, future.seed = TRUE, future.scheduling = 1)))),
+      error = function(e) e)
+  }
   out <- list()
   todo <- seq_along(features)
+  fails_in_row <- 0L
   for (round in 0:retry_rounds) {
     if (!length(todo)) break
     if (round > 0) {
@@ -121,36 +146,51 @@ download_rounds <- function(features, FUN, fun_args, retry_rounds = 2, retry_wai
               " s before retry round ", round, " of ", retry_rounds)
       Sys.sleep(retry_wait * round)
     }
-    res <- tryCatch(
-      do.call(future.apply::future_lapply,
-              c(list(X = features[todo], FUN = FUN), fun_args,
-                list(future.packages = packages, future.seed = TRUE,
-                     future.scheduling = if (length(todo) > 20) 10 else 1))),
-      FutureInterruptError = function(e) e, FutureError = function(e) e)
-    if (inherits(res, c("FutureInterruptError", "FutureError"))) {
-      msg <- strsplit(conditionMessage(res), "\n")[[1]][1]
-      message("A parallel worker stopped (", substr(msg, 1, 200), "); the unfinished scenes of this round ",
-              "are tried again", if (round < retry_rounds) " in the next round" else " on the next run",
-              " (downloaded scenes are kept). Fewer workers use less memory.")
-      # new workers for the current plan (a dead worker is not replaced otherwise): switch to
-      # sequential, which stops the old ones, and set the same plan again
-      cur <- future::plan("list")
-      try({
-        future::plan(future::sequential)
-        future::plan(cur)
-      }, silent = TRUE)
-      res <- dplyr::tibble(file = vapply(todo, name_of, character(1)), status = "ERROR",
-                           attempts = 0L, message = substr(paste("worker stopped:", msg), 1, 500))
-    } else {
-      res <- dplyr::bind_rows(res)
+    bsize <- max(1L, n_workers * per_worker)
+    batches <- split(todo, ceiling(seq_along(todo) / bsize))
+    t0 <- Sys.time(); done <- 0L; n_ok <- 0L
+    res_round <- list()
+    for (bi in seq_along(batches)) {
+      idx <- batches[[bi]]
+      res <- run_batch(idx)
+      if (inherits(res, "error")) {
+        msg <- strsplit(conditionMessage(res), "\n")[[1]][1]
+        message("A parallel worker stopped in batch ", bi, " of ", length(batches), " (", substr(msg, 1, 300),
+                "); its ", length(idx), " scene(s) are tried again later (downloaded scenes are kept).")
+        res <- dplyr::tibble(file = vapply(idx, name_of, character(1)), status = "ERROR",
+                             attempts = 0L, message = substr(paste("worker stopped:", msg), 1, 500))
+        fails_in_row <- fails_in_row + 1L
+        if (fails_in_row >= max_worker_failures && n_workers > 1) {
+          n_workers <- max(1L, n_workers %/% 2L)
+          message("  ", fails_in_row, " batches lost in a row: going on with ", n_workers, " worker(s)")
+          fails_in_row <- 0L
+        }
+        n_workers <- restart_workers(n_workers)
+        bsize_new <- max(1L, n_workers * per_worker)
+        if (bsize_new != bsize && bi < length(batches)) {     # re-split what is left of the round
+          rest <- unlist(batches[(bi + 1):length(batches)])
+          batches <- c(batches[seq_len(bi)], split(rest, ceiling(seq_along(rest) / bsize_new)))
+          bsize <- bsize_new
+        }
+      } else {
+        fails_in_row <- 0L
+      }
+      res$feature <- idx
+      res_round[[length(res_round) + 1]] <- res
+      done <- done + length(idx); n_ok <- n_ok + sum(res$status %in% c("SUCCESS", "EXISTS"))
+      if (length(batches) > 1) {
+        el <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+        message(sprintf("  round %d: %d of %d scene(s) done (%d ok), %.1f min, about %.0f min left", round, done,
+                        length(todo), n_ok, el, el / done * (length(todo) - done)))
+      }
     }
+    res <- dplyr::bind_rows(res_round)
     res$round <- round
-    res$feature <- todo
     out[[length(out) + 1]] <- res
-    todo <- todo[res$status == "ERROR"]
+    todo <- res$feature[res$status == "ERROR"]
   }
   res <- dplyr::bind_rows(out)
-  # one row per scene: its last attempt (by feature, as a failed round may not know the file names)
+  # one row per scene: its last attempt (by feature, as a lost batch may not know the file names)
   res <- res %>% dplyr::group_by(feature) %>% dplyr::slice_tail(n = 1) %>% dplyr::ungroup()
   res$feature <- NULL
   res
