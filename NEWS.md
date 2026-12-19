@@ -1,5 +1,22 @@
 # snowman (development version)
 
+## Copernicus DEM
+
+* The DEM is now the Copernicus GLO-30 DEM (`cop-dem-glo-30` on the Planetary Computer), written as
+  `predictors/COPDEM.tif` (Sentinel-2: `COPDEM30.tif` and `COPDEM.tif`). The ALOS DSM is no longer
+  downloaded. Sites processed with earlier versions keep working: where `COPDEM.tif` is missing,
+  `ALOSDEM.tif` is used (classification hillshade, `calc_snow_variables()`). Running
+  `calc_predictors()` again on such a site adds `COPDEM.tif`, which is then used.
+
+## Missing WRS rows
+
+* `extract_landsat()` dropped a WRS row of an acquisition when the catalogue footprint of another row
+  seemed to cover the area. The footprints are not reliable for this, above all for Landsat 5: at
+  Kilpisjarvi 50 of 113 Landsat 5 acquisitions of path 195 had only row 11, leaving most of the area
+  empty. After the download, the dropped rows of every acquisition whose images leave part of the area
+  empty are now downloaded too and mosaicked in the same run. For sites downloaded earlier, running
+  `extract_landsat()` again fetches the missing rows of partial images still on disk.
+
 ## Mosaicking without memory growth
 
 * `extract_landsat()` mosaics the WRS rows of an acquisition straight from their files to a temporary

@@ -66,7 +66,8 @@ Invisibly, the predictor directory.
 \description{
 The Sentinel-2 counterpart of \code{\link[=calc_predictors]{calc_predictors()}}. Writes into \verb{<base_sentinel2_dir>/<site_name>/predictors}:
 \itemize{
-\item \code{ALOSDEM30.tif} (ALOS DEM, 30 m, for the hillshade of each image), \code{ALOSDEM.tif} (DEM at 10 m),
+\item \code{COPDEM30.tif} (Copernicus GLO-30 DEM, 30 m, for the hillshade of each image), \code{COPDEM.tif} (DEM
+at 10 m; sites of earlier versions: \code{ALOSDEM30.tif}, \code{ALOSDEM.tif}, which are still used),
 \code{slope.tif} (degrees x 100, 10 m)
 \item \code{ESALC.tif} (ESA WorldCover 2021, native 10 m) and \code{ESAW.tif} (proportion of water in the
 surrounding 3 x 3 pixels, i.e. 30 m, as in the Landsat version)

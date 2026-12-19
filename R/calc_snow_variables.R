@@ -376,7 +376,7 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
   if (fact > 1) esalc <- aggregate(esalc, fact, getmode)
   rs[["esalc"]] <- project(esalc, rs, method = "near")
   
-  dem <- rast(paste0(predictor_dir, "/ALOSDEM.tif"))
+  dem <- rast(dem_path(predictor_dir))
   rs[["elevation"]] <- project(dem, rs)
   
   mi <- rast(paste0(predictor_dir, "/medianindices.tif"))

@@ -177,7 +177,8 @@ s2_baseline <- function(image_df, file) {
 #'
 #' The Sentinel-2 counterpart of [calc_predictors()]. Writes into `<base_sentinel2_dir>/<site_name>/predictors`:
 #' \itemize{
-#'   \item `ALOSDEM30.tif` (ALOS DEM, 30 m, for the hillshade of each image), `ALOSDEM.tif` (DEM at 10 m),
+#'   \item `COPDEM30.tif` (Copernicus GLO-30 DEM, 30 m, for the hillshade of each image), `COPDEM.tif` (DEM
+#'   at 10 m; sites of earlier versions: `ALOSDEM30.tif`, `ALOSDEM.tif`, which are still used),
 #'   `slope.tif` (degrees x 100, 10 m)
 #'   \item `ESALC.tif` (ESA WorldCover 2021, native 10 m) and `ESAW.tif` (proportion of water in the
 #'   surrounding 3 x 3 pixels, i.e. 30 m, as in the Landsat version)
@@ -266,8 +267,9 @@ calc_predictors_s2 <- function(image_df, site_name, base_sentinel2_dir, max_per_
   tmpl <- terra::rast(terra::rast(file.path(image_dir, image_df$file[1]))[[1]])
 
   # ---- DEM, slope, ESA WorldCover --------------------------------------------------------------
-  static_files <- file.path(predictor_dir, c("ALOSDEM30.tif", "ALOSDEM.tif", "slope.tif", "ESALC.tif", "ESAW.tif"))
-  if (force || !all(file.exists(static_files))) {
+  static_files <- file.path(predictor_dir, c("slope.tif", "ESALC.tif", "ESAW.tif"))
+  has_dem <- function(sfx) any(file.exists(file.path(predictor_dir, paste0(c("COPDEM", "ALOSDEM"), sfx, ".tif"))))
+  if (force || !all(file.exists(static_files)) || !has_dem("30") || !has_dem("")) {
     s2_static_predictors(tmpl, predictor_dir)
   }
 
@@ -398,36 +400,10 @@ s2_static_predictors <- function(tmpl, predictor_dir) {
   aoi30 <- sf::st_as_sf(sf::st_as_sfc(sf::st_bbox(sf::st_buffer(aoi, 100))))
   s_obj <- rstac::stac("https://planetarycomputer.microsoft.com/api/stac/v1/")
 
-  # ALOS DEM: one virtual mosaic, warped in one step to 30 m (as in calc_predictors())
-  it_obj <- stac_with_retry(function() {
-    s_obj %>%
-      rstac::stac_search(collections = "alos-dem", bbox = as.numeric(sf::st_bbox(sf::st_transform(aoi30, 4326))),
-                         limit = 1000) %>%
-      rstac::get_request()
-  }, label = "STAC search alos-dem")
-  dem_urls <- unlist(lapply(it_obj$features, function(ft) {
-    u <- make_vsicurl_url_dem(sort(rstac::assets_url(ft)))
-    u[endsWith(u, "_DSM.tif")]
-  }))
-  if (length(dem_urls) == 0) stop("No ALOS DEM tiles found")
-  vrt_file <- file.path(predictor_dir, "alos_dsm.vrt")
-  if (file.exists(vrt_file)) unlink(vrt_file)
-  sf::gdal_utils("buildvrt", source = dem_urls, destination = vrt_file, options = c("-resolution", "highest"))
-  dem_file <- file.path(predictor_dir, "alos_dsm_warped.tif")
-  sf::gdal_utils("warp", source = vrt_file, destination = dem_file,
-                 options = c("-t_srs", terra::crs(tmpl), "-te", sf::st_bbox(aoi30), "-tr", c(30, 30),
-                             "-r", "bilinear", "-dstnodata", "-9999", "-overwrite"))
-  dem30 <- terra::rast(dem_file) * 1
-  dem30[dem30 < -500] <- NA
-  for (i in 1:20) {
-    if (!any(is.na(terra::values(dem30, mat = FALSE)))) break
-    dem30 <- terra::focal(dem30, 3, "mean", na.policy = "only", na.rm = TRUE)
-  }
-  dem30[dem30 < 0] <- 0
-  dem30[is.na(dem30)] <- 0
+  # Copernicus GLO-30 DEM: one virtual mosaic, warped in one step to 30 m (as in calc_predictors())
+  dem30 <- download_dem30(as.numeric(sf::st_bbox(aoi30)), terra::crs(tmpl), predictor_dir)
   names(dem30) <- "dem"
-  unlink(c(vrt_file, dem_file))
-  terra::writeRaster(dem30, file.path(predictor_dir, "ALOSDEM30.tif"), overwrite = TRUE)
+  terra::writeRaster(dem30, file.path(predictor_dir, "COPDEM30.tif"), overwrite = TRUE)
 
   # ESA WorldCover 2021, warped tile by tile onto the image grid (10 m), mosaicked with max
   it_obj <- stac_with_retry(function() {
@@ -476,7 +452,7 @@ s2_static_predictors <- function(tmpl, predictor_dir) {
 
   dem10 <- terra::project(dem30, tmpl, method = "bilinear")
   names(dem10) <- "dem"
-  terra::writeRaster(dem10, file.path(predictor_dir, "ALOSDEM.tif"), overwrite = TRUE)
+  terra::writeRaster(dem10, file.path(predictor_dir, "COPDEM.tif"), overwrite = TRUE)
   invisible(TRUE)
 }
 
@@ -707,7 +683,7 @@ s2_feature_stack <- function(file, image_dir, predictor_dir, baseline = NA, vars
 
 # Internal: hillshade with the sun position at the acquisition time, from the 30 m DEM
 s2_hillshade <- function(file, predictor_dir, tmpl, esaw) {
-  dem <- terra::rast(file.path(predictor_dir, "ALOSDEM30.tif"))
+  dem <- terra::rast(dem_path(predictor_dir, "30"))
   p <- strsplit(gsub("GMT.tif$", "", basename(file)), "_")[[1]]
   time <- lubridate::ymd_hms(paste(p[4], p[6]))
   cen <- sf::st_coordinates(sf::st_transform(sf::st_centroid(sf::st_as_sfc(sf::st_bbox(tmpl))), 4326))

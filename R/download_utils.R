@@ -49,7 +49,7 @@ image_sensor <- function(files) {
 }
 
 # Internal: Landsat and Sentinel-2 data of a site must be in separate base directories: they use the
-# same folders and file names (predictors/ALOSDEM.tif, ESALC.tif, medianindices.tif, ...) on different
+# same folders and file names (predictors/COPDEM.tif, ESALC.tif, medianindices.tif, ...) on different
 # grids, so one would overwrite or be mixed with the other. Stops if the site folder holds images or
 # classifications of the other sensor.
 check_single_sensor <- function(site_dir, sensor) {
@@ -270,4 +270,62 @@ drop_stale_classifications <- function(image_dir, files) {
   cdir <- file.path(dirname(image_dir), "classifications")
   unlink(file.path(cdir, files))
   invisible(NULL)
+}
+
+# ==========================================================================
+# Digital elevation model
+#
+# The DEM is the Copernicus GLO-30 DEM ("cop-dem-glo-30" on the Planetary Computer), written as
+# predictors/COPDEM.tif. Earlier versions used the ALOS World 3D DSM (ALOSDEM.tif); sites processed
+# with them keep working: dem_path() takes COPDEM.tif when it exists and ALOSDEM.tif otherwise.
+# ==========================================================================
+
+# Internal: path of the site's DEM in `predictor_dir` (suffix "30": the 30 m DEM of the Sentinel-2
+# predictors): COPDEM<suffix>.tif, or ALOSDEM<suffix>.tif of earlier versions
+dem_path <- function(predictor_dir, suffix = "") {
+  for (nm in c("COPDEM", "ALOSDEM")) {
+    f <- file.path(predictor_dir, paste0(nm, suffix, ".tif"))
+    if (file.exists(f)) return(f)
+  }
+  stop("No DEM (COPDEM", suffix, ".tif or ALOSDEM", suffix, ".tif) in ", predictor_dir,
+       ": run the predictor step first", call. = FALSE)
+}
+
+# Internal: 30 m DEM for the extent `te` (xmin, ymin, xmax, ymax) in `crs_wkt`. The tiles are combined
+# into one virtual mosaic and warped in one step (no seams along tile borders); small voids are filled
+# from their neighbours, values below 0 m (sea) and remaining voids become 0. Returns an in-memory
+# SpatRaster named "elevation". `collection` "cop-dem-glo-30" (default) or "alos-dem".
+download_dem30 <- function(te, crs_wkt, tmp_dir, collection = "cop-dem-glo-30") {
+  pattern <- if (collection == "alos-dem") "_DSM.tif" else "DEM.tif"
+  nodata <- if (collection == "alos-dem") "-9999" else "-32767"
+  box <- sf::st_as_sfc(sf::st_bbox(c(xmin = te[[1]], ymin = te[[2]], xmax = te[[3]], ymax = te[[4]]),
+                                   crs = sf::st_crs(crs_wkt)))
+  bb <- as.numeric(sf::st_bbox(sf::st_transform(box, 4326)))
+  s_obj <- rstac::stac("https://planetarycomputer.microsoft.com/api/stac/v1/")
+  it_obj <- stac_with_retry(function() {
+    s_obj %>% rstac::stac_search(collections = collection, bbox = bb, limit = 1000) %>% rstac::get_request()
+  }, label = paste("STAC search", collection))
+  urls <- unique(unlist(lapply(it_obj$features, function(ft) {
+    u <- make_vsicurl_url_dem(sort(rstac::assets_url(ft)), collection)
+    u[endsWith(u, pattern)]
+  })))
+  if (length(urls) == 0) stop("No ", collection, " tiles found for the area")
+  vrt_file <- tempfile("dem_", tmp_dir, ".vrt"); dem_file <- tempfile("dem_", tmp_dir, ".tif")
+  on.exit(unlink(c(vrt_file, dem_file)), add = TRUE)
+  # "-resolution highest": tiles north of 50 N (Copernicus) / 60 N (ALOS) have coarser longitude spacing
+  sf::gdal_utils("buildvrt", source = urls, destination = vrt_file,
+                 options = c("-resolution", "highest", "-srcnodata", nodata, "-vrtnodata", nodata))
+  sf::gdal_utils("warp", source = vrt_file, destination = dem_file,
+                 options = c("-t_srs", crs_wkt, "-te", as.character(te), "-tr", c(30, 30),
+                             "-r", "bilinear", "-dstnodata", "-9999", "-overwrite"))
+  dem <- terra::rast(dem_file) * 1      # into memory, so the temporary files can be deleted
+  dem[dem < -500] <- NA
+  for (i in 1:20) {
+    if (!any(is.na(terra::values(dem, mat = FALSE)))) break
+    dem <- terra::focal(dem, 3, "mean", na.policy = "only", na.rm = TRUE)
+  }
+  dem[dem < 0] <- 0
+  dem[is.na(dem)] <- 0
+  names(dem) <- "elevation"
+  dem
 }

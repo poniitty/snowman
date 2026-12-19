@@ -444,6 +444,14 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     })
   })
 
+  # Rows dropped as covered by another row of the same acquisition. The footprints of the catalogue
+  # are not reliable for this (above all for Landsat 5: at Kilpisjarvi, 50 of 113 acquisitions of path
+  # 195 kept only row 11, which left a median 67 % of the AOI empty): after the download, the dropped rows of
+  # every acquisition whose images leave part of the AOI empty are downloaded too and mosaicked.
+  itst_all <- itst
+  it_all <- it_obj
+  dropped_ids <- setdiff(itst$`landsat:scene_id`, tt %>% pull(`landsat:scene_id`))
+
   itst <- itst %>%
     filter(`landsat:scene_id` %in% (tt %>% pull(`landsat:scene_id`)))
 
@@ -463,6 +471,32 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
                                       max_retries = max_retries, retry_rounds = retry_rounds,
                                       retry_wait = retry_wait, http_retries = http_retries,
                                       http_retry_delay = http_retry_delay)
+
+  # Second pass: the rows dropped above, for acquisitions whose downloaded images leave part of the AOI
+  # empty (fill proportion >= 0.005, as in closed_acquisitions())
+  if (length(dropped_ids)) {
+    ok <- res$file[res$status %in% c("SUCCESS", "EXISTS")]
+    fill <- vapply(ok, function(f) {
+      r <- try(terra::rast(file.path(area_landsat_dir, f))[[4]], silent = TRUE)
+      if (inherits(r, "try-error")) return(NA_real_)
+      mean(is.na(terra::values(r, mat = FALSE)))
+    }, numeric(1))
+    part_acq <- unique(group_from_file(ok[!is.na(fill) & fill >= 0.005], "landsat"))
+    it2 <- it_all %>%
+      items_filter(filter_fn = function(x) {
+        x$properties$`landsat:scene_id` %in% dropped_ids && feat_group(x) %in% part_acq
+      })
+    if (length(it2$features)) {
+      message(length(it2$features), " more WRS row(s) for ", length(part_acq),
+              " acquisition(s) whose images leave part of the area empty")
+      res2 <- process_features_in_parallel(it2, area_landsat_dir, aoi, workers, epsg = epsg,
+                                           max_retries = max_retries, retry_rounds = retry_rounds,
+                                           retry_wait = retry_wait, http_retries = http_retries,
+                                           http_retry_delay = http_retry_delay)
+      res <- dplyr::bind_rows(res, res2)
+    }
+  }
+  itst <- itst_all
 
   # Renaming platforms for compatibility
   itst$platform <- unname(short[itst$platform])

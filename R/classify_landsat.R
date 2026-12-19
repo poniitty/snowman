@@ -248,7 +248,7 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
     if (sum(!is.na(terra::values(r[[1]]))) > 100) {
       # Calculate hillshade if it is used in the model
       if ("hillshade" %in% mod_vars) {
-        dem <- terra::rast(paste0(predictor_dir, "/ALOSDEM.tif"))
+        dem <- terra::rast(dem_path(predictor_dir))
         lat <- st_coordinates(st_transform(st_centroid(st_as_sf(st_as_sfc(st_bbox(dem)))), 4326))[1, "Y"]
         lon <- st_coordinates(st_transform(st_centroid(st_as_sf(st_as_sfc(st_bbox(dem)))), 4326))[1, "X"]
         time <- ymd_hms(paste(str_split(gsub(".tif", "", imageid), "_")[[1]][4],

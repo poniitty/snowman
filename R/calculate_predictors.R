@@ -80,58 +80,10 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
     sf::st_as_sf()
   
   if (data_source == "rstac") {
-    # ALOS DEM from STAC
+    # Copernicus GLO-30 DEM (earlier versions: ALOS World 3D DSM)
     s_obj <- stac("https://planetarycomputer.microsoft.com/api/stac/v1/")
-    it_obj <- s_obj %>%
-      stac_search(collections = "alos-dem",
-                  bbox = st_bbox(aoi %>% st_transform(4326)),
-                  limit = 1000) %>%
-      get_request()
-    
-    # Collect the URLs of all ALOS DSM tiles that intersect the AOI
-    dem_urls <- unlist(lapply(it_obj$features, function(ft) {
-      full_url <- make_vsicurl_url_dem(assets_url(ft) %>% sort)
-      full_url[endsWith(full_url, "_DSM.tif")]
-    }))
+    dem <- download_dem30(as.numeric(st_bbox(aoi)), st_crs(aoi)$wkt, predictor_dir)
 
-    # Combine the tiles into ONE seamless virtual mosaic (still in lat/lon)
-    # and reproject that in a single step. Warping each tile separately and
-    # mosaicking afterwards leaves edge strips without data along the tile
-    # borders, which were then set to 0 m elevation (= the lines).
-    # "-resolution highest" because tiles north of 60N have coarser
-    # longitude spacing than tiles further south.
-    vrt_file <- file.path(predictor_dir, "alos_dsm.vrt")
-    if (file.exists(vrt_file)) unlink(vrt_file) # buildvrt via sf has no -overwrite
-    gdal_utils("buildvrt",
-               source = dem_urls,
-               destination = vrt_file,
-               options = c("-resolution", "highest"))
-
-    dem_file <- file.path(predictor_dir, "alos_dsm_warped.tif")
-    gdal_utils("warp",
-               source = vrt_file,
-               destination = dem_file,
-               options = c(
-                 "-t_srs", st_crs(aoi)$wkt,
-                 "-te", st_bbox(aoi),
-                 "-tr", c(30, 30),
-                 "-r", "bilinear",
-                 "-dstnodata", "-9999",
-                 "-overwrite"
-               ))
-
-    dem <- rast(dem_file) * 1  # read into memory so the temp files can be deleted
-    dem[dem < -500] <- NA      # remaining void / nodata values
-
-    # Fill possible small voids from their neighbours instead of setting them to 0
-    for (i in 1:20) {
-      if (!any(is.na(values(dem, mat = FALSE)))) break
-      dem <- focal(dem, 3, "mean", na.policy = "only", na.rm = TRUE)
-    }
-    dem[dem < 0] <- 0
-    dem[is.na(dem)] <- 0
-    unlink(c(vrt_file, dem_file))
-    
     # ESA WorldCover from STAC
     it_obj <- s_obj %>%
       stac_search(collections = "esa-worldcover",
@@ -215,9 +167,8 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
     
     dem <- terra::project(dem, r)
     
-    writeRaster(dem, paste0(predictor_dir, "/ALOSDEM.tif"), overwrite = TRUE)
-    
-    unlink(list.files(predictor_dir, pattern = "_DSM.tif", full.names = TRUE))
+    writeRaster(dem, paste0(predictor_dir, "/COPDEM.tif"), overwrite = TRUE)
+
     unlink(list.files(predictor_dir, pattern = "_Map.tif", full.names = TRUE))
     
   }
@@ -498,14 +449,8 @@ stac_datetime <- function(start_date, end_date) {
 }
 
 # Internal Function to Create a Base URL with Microsoft Planetary Computer
-make_vsicurl_url_dem <- function(base_url) {
-  paste0(
-    "/vsicurl", 
-    "?pc_url_signing=yes",
-    "&pc_collection=alos-dem",
-    "&url=",
-    base_url
-  )
+make_vsicurl_url_dem <- function(base_url, collection = "cop-dem-glo-30") {
+  paste0("/vsicurl", "?pc_url_signing=yes", "&pc_collection=", collection, "&url=", base_url)
 }
 
 # Internal Function to Create a Base URL with Microsoft Planetary Computer
