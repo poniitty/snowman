@@ -34,10 +34,10 @@ Imports:
     tidyr,
     zoo,
     ggplot2,
-    lightgbm (>= 4.0.0)
-Suggests:
-    testthat (>= 3.0.0),
+    lightgbm (>= 4.0.0),
     RhpcBLASctl
+Suggests:
+    testthat (>= 3.0.0)
 Depends: 
     R (>= 3.5)
 Config/testthat/edition: 3

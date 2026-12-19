@@ -270,12 +270,20 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
     # of this session (set e.g. by OpenMP in an earlier step), which can put all of them on one core
     old_env <- omp_single_thread_env()
     on.exit(restore_env(old_env), add = TRUE)
+    # one BLAS thread in this session while the workers run: forked workers inherit it. A threaded BLAS
+    # (OpenBLAS, MKL) in every worker oversubscribes the cores: on a 2-core test, two forked workers with
+    # the default BLAS threads were 5.6 times slower than one process; with one thread each, 1.5 times faster
+    old_blas <- RhpcBLASctl::blas_get_num_procs()
+    RhpcBLASctl::blas_set_num_threads(1)
+    on.exit(RhpcBLASctl::blas_set_num_threads(old_blas), add = TRUE)
   }
   if (os == "Windows" && workers > 1) {
     cl <- makeCluster(workers)
     on.exit(stopCluster(cl), add = TRUE)
     clusterEvalQ(cl, {
       library(mgcv)
+      RhpcBLASctl::blas_set_num_threads(1)
+      RhpcBLASctl::omp_set_num_threads(1)
     })
   }
   
@@ -832,13 +840,11 @@ snow_obs_near <- function(obs, doys, day, window = 30) {
 }
 
 # Internal: in a parallel worker, run on any core of the job (not the one an OpenMP binding of the parent
-# session may have fixed) and use one BLAS thread (with RhpcBLASctl, if installed): with a threaded
+# session may have fixed) and use one BLAS thread (RhpcBLASctl): with a threaded
 # BLAS, every worker would otherwise start as many threads as there are cores
 worker_threads_single <- function() {
   release_core_binding()
-  if (requireNamespace("RhpcBLASctl", quietly = TRUE)) {
-    try(RhpcBLASctl::blas_set_num_threads(1), silent = TRUE)
-    try(RhpcBLASctl::omp_set_num_threads(1), silent = TRUE)
-  }
+  try(RhpcBLASctl::blas_set_num_threads(1), silent = TRUE)
+  try(RhpcBLASctl::omp_set_num_threads(1), silent = TRUE)
   invisible(NULL)
 }

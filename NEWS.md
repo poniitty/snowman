@@ -8,9 +8,11 @@
   number of distinct days (at most 365) instead of the number of images. Only pixels that have not yet
   converged are iterated further. On the 8 km test windows the fit is 5-7 times faster; the whole
   Andoya window (1391 images) takes 4.8 min on one core.
-* Parallel workers of `calc_snow_variables()` use one OpenMP/BLAS thread each (BLAS with the suggested
-  package RhpcBLASctl) and are released from a core binding inherited from the session, which could put
-  all forked workers on one core.
+* Parallel workers of `calc_snow_variables()` use one BLAS and OpenMP thread each and are released from
+  a core binding inherited from the session. R linked to a threaded BLAS (OpenBLAS, MKL; usual on HPC
+  systems) otherwise starts as many BLAS threads in every worker as there are cores: on a 2-core test,
+  two forked workers were 5.6 times slower than one process, and with 16 workers the oversubscription
+  is far worse. RhpcBLASctl, which sets the BLAS threads, is now a dependency (Imports).
 
 ## Geolocation of Landsat TM scenes
 
