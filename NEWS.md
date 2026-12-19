@@ -1,5 +1,17 @@
 # snowman (development version)
 
+## Faster snow variables
+
+* `calc_snow_variables()` (method "fast") sums each pixel's observations per day of the year before
+  fitting its snow curve: the curve depends on the day only, so the likelihood and all results are
+  unchanged (tested identical to the decimal on Andoya and Kilpisjarvi), but the cost grows with the
+  number of distinct days (at most 365) instead of the number of images. Only pixels that have not yet
+  converged are iterated further. On the 8 km test windows the fit is 5-7 times faster; the whole
+  Andoya window (1391 images) takes 4.8 min on one core.
+* Parallel workers of `calc_snow_variables()` use one OpenMP/BLAS thread each (BLAS with the suggested
+  package RhpcBLASctl) and are released from a core binding inherited from the session, which could put
+  all forked workers on one core.
+
 ## Geolocation of Landsat TM scenes
 
 * New `locate_landsat()`, run between `extract_landsat()` and `calc_predictors()`: checks every Landsat

@@ -265,6 +265,12 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
   workers <- cpu_workers(workers, "the snow variables")
   os <- Sys.info()["sysname"]
   cl <- NULL
+  if (workers > 1) {
+    # one OpenMP/BLAS thread per worker and no thread binding: forked workers inherit the core binding
+    # of this session (set e.g. by OpenMP in an earlier step), which can put all of them on one core
+    old_env <- omp_single_thread_env()
+    on.exit(restore_env(old_env), add = TRUE)
+  }
   if (os == "Windows" && workers > 1) {
     cl <- makeCluster(workers)
     on.exit(stopCluster(cl), add = TRUE)
@@ -572,31 +578,36 @@ solve_spd_many <- function(A, b) {
 # Internal: penalised IRLS for many pixels (W, Y: m x n weights and snow proportions; X: n x p basis rows
 # of the observations), for each lambda of the grid; returns the coefficients at each pixel's best
 # lambda and whether that fit converged
-fit_snow_curves <- function(W, Y, X, S, rankS, lambdas, maxit = 30, tol = 1e-6) {
+fit_snow_curves <- function(W, Y, X, S, rankS, lambdas, maxit = 30, tol = 1e-6, sat = NULL) {
   m <- nrow(W); p <- ncol(X)
   XX <- do.call(cbind, lapply(seq_len(p), function(a) X[, a] * X))   # n x p^2
-  sat <- rowSums(W * (ifelse(Y > 0, Y * log(Y), 0) + ifelse(Y < 1, (1 - Y) * log(1 - Y), 0)))
+  if (is.null(sat)) sat <- rowSums(W * (ifelse(Y > 0, Y * log(Y), 0) + ifelse(Y < 1, (1 - Y) * log(1 - Y), 0)))
   beta <- matrix(0, m, p)
   beta[, 1] <- stats::qlogis(pmin(pmax(rowSums(W * Y) / rowSums(W), 0.01), 0.99))
   best_v <- rep(Inf, m); best_b <- beta; best_conv <- rep(FALSE, m); best_A <- array(0, c(m, p, p))
+  tX <- t(X)
+  A <- array(0, c(m, p, p)); logdet <- numeric(m)
   for (lam in lambdas) {
     conv <- rep(FALSE, m)
+    act <- seq_len(m)                 # only the pixels that have not converged are iterated further
     for (it in seq_len(maxit)) {
-      eta <- pmin(pmax(beta %*% t(X), -30), 30)
+      eta <- pmin(pmax(beta[act, , drop = FALSE] %*% tX, -30), 30)
       mu <- stats::plogis(eta)
       v <- pmax(mu * (1 - mu), 1e-10)
-      ww <- W * v
-      z <- eta + (Y - mu) / v
-      A <- array(ww %*% XX, c(m, p, p)) + rep(lam * S, each = m)
-      r <- solve_spd_many(A, (ww * z) %*% X)
-      conv <- rowSums(abs(r$x - beta)) < tol * p
-      beta <- r$x
-      if (all(conv)) break
+      ww <- W[act, , drop = FALSE] * v
+      z <- eta + (Y[act, , drop = FALSE] - mu) / v
+      Aa <- array(ww %*% XX, c(length(act), p, p)) + rep(lam * S, each = length(act))
+      r <- solve_spd_many(Aa, (ww * z) %*% X)
+      ca <- rowSums(abs(r$x - beta[act, , drop = FALSE])) < tol * p
+      beta[act, ] <- r$x; A[act, , ] <- Aa; logdet[act] <- r$logdet
+      conv[act] <- ca
+      act <- act[!ca]
+      if (!length(act)) break
     }
-    eta <- pmin(pmax(beta %*% t(X), -30), 30)
+    eta <- pmin(pmax(beta %*% tX, -30), 30)
     mu <- stats::plogis(eta)
     dev <- -2 * (rowSums(W * (Y * log(pmax(mu, 1e-12)) + (1 - Y) * log(pmax(1 - mu, 1e-12)))) - sat)
-    V <- dev / 2 + lam * rowSums((beta %*% S) * beta) / 2 + r$logdet / 2 - rankS * log(lam) / 2
+    V <- dev / 2 + lam * rowSums((beta %*% S) * beta) / 2 + logdet / 2 - rankS * log(lam) / 2
     better <- is.finite(V) & V < best_v
     best_v[better] <- V[better]; best_b[better, ] <- beta[better, ]; best_conv[better] <- conv[better]
     best_A[better, , ] <- A[better, , , drop = FALSE]
@@ -608,6 +619,7 @@ fit_snow_curves <- function(W, Y, X, S, rankS, lambdas, maxit = 30, tol = 1e-6) 
 # Internal: one block of pixels (list of cells, snow, nosnow) for the parallel workers
 snow_vars_job <- function(j, doys, years, extradf, basis, lambdas, knots = "pixel", knot_step = 10,
                           min_obs = 20, threshold = 0.5) {
+  worker_threads_single()
   snow_vars_fast(j$cells, j$snow, j$nosnow, doys, years, extradf, basis, lambdas, knots, knot_step,
                  min_obs, threshold)
 }
@@ -654,11 +666,21 @@ snow_vars_fast <- function(cells, snow, nosnow, doys, years, extradf, basis, lam
   } else {
     gkey <- rep("landscape", length(fit))
   }
+  # The curve depends on the day of the year only, so the observations of a pixel are summed per day
+  # (weights) and averaged (snow proportions, weighted): the likelihood is the same, and the fit costs
+  # the number of distinct days (at most 365) instead of the number of images. The saturated
+  # log-likelihood (for the deviance explained) is taken from the single observations.
+  sat <- rowSums(wt * (ifelse(y > 0, y * log(y), 0) + ifelse(y < 1, (1 - y) * log(1 - y), 0)))
+  ud <- sort(unique(d))
+  G <- matrix(0, length(d), length(ud)); G[cbind(seq_along(d), match(d, ud))] <- 1
+  wa <- wt[fit, , drop = FALSE] %*% G
+  ya <- ((wt[fit, , drop = FALSE] * y[fit, , drop = FALSE]) %*% G) / wa
+  ya[!is.finite(ya)] <- 0
   for (g in unique(gkey)) {
-    ix <- fit[gkey == g]
+    ii <- which(gkey == g); ix <- fit[ii]
     B <- if (g == "landscape") basis else snow_basis_cached(kn[match(g, gkey), ], basis$M)
-    r <- snow_fit_derive(wt[ix, , drop = FALSE], y[ix, , drop = FALSE], B$X[d, , drop = FALSE], B, lambdas,
-                         threshold)
+    r <- snow_fit_derive(wa[ii, , drop = FALSE], ya[ii, , drop = FALSE], B$X[ud, , drop = FALSE], B, lambdas,
+                         threshold, sat = sat[ix])
     out[ix, names(r)] <- r
   }
   out
@@ -701,15 +723,15 @@ snow_basis_cached <- function(kn, M) {
 }
 
 # Internal: fit the pixels W, Y (one basis X) and derive the variables of cal_scd()
-snow_fit_derive <- function(W, Y, X, basis, lambdas, threshold = 0.5) {
-  f <- fit_snow_curves(W, Y, X, basis$S, basis$rankS, lambdas)
+snow_fit_derive <- function(W, Y, X, basis, lambdas, threshold = 0.5, sat = NULL) {
+  if (is.null(sat)) sat <- rowSums(W * (ifelse(Y > 0, Y * log(Y), 0) + ifelse(Y < 1, (1 - Y) * log(1 - Y), 0)))
+  f <- fit_snow_curves(W, Y, X, basis$S, basis$rankS, lambdas, sat = sat)
   ok <- f$conv                                    # (not converged: NA, as a failed gam())
   b <- f$beta
   m <- nrow(W)
   # deviance explained
   eta <- pmin(pmax(b %*% t(X), -30), 30); mu <- stats::plogis(eta)
   ll <- function(mu) rowSums(W * (Y * log(pmax(mu, 1e-12)) + (1 - Y) * log(pmax(1 - mu, 1e-12))))
-  sat <- rowSums(W * (ifelse(Y > 0, Y * log(Y), 0) + ifelse(Y < 1, (1 - Y) * log(1 - Y), 0)))
   mu0 <- rowSums(W * Y) / rowSums(W)
   gamr2 <- 1 - (sat - ll(mu)) / (sat - ll(matrix(mu0, m, ncol(W))))
   # the curve over the year and the variables derived from it, as in cal_scd()
@@ -807,4 +829,16 @@ snow_obs_near <- function(obs, doys, day, window = 30) {
   D <- pmin(D, 365 - D)
   out[k] <- rowSums(obs[k, , drop = FALSE] & D <= window)
   out
+}
+
+# Internal: in a parallel worker, run on any core of the job (not the one an OpenMP binding of the parent
+# session may have fixed) and use one BLAS thread (with RhpcBLASctl, if installed): with a threaded
+# BLAS, every worker would otherwise start as many threads as there are cores
+worker_threads_single <- function() {
+  release_core_binding()
+  if (requireNamespace("RhpcBLASctl", quietly = TRUE)) {
+    try(RhpcBLASctl::blas_set_num_threads(1), silent = TRUE)
+    try(RhpcBLASctl::omp_set_num_threads(1), silent = TRUE)
+  }
+  invisible(NULL)
 }
