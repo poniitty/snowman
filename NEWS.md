@@ -1,5 +1,17 @@
 # snowman (development version)
 
+## Faster geolocation check
+
+* `locate_landsat()` checks scenes in groups of up to `group_size` (8) scenes within the same
+  `group_days` (5) days of the year. The reference scenes are read, the fingerprint made, the FFTs of
+  the fixed references (water, fingerprint) computed and the control scene tested once per group
+  instead of once per scene; each scene then only reads itself. The references are the ones nearest to
+  the group's middle day (at most `group_days`/2 days from each scene's own nearest).
+* `ncc_fft()` takes the precomputed FFTs of its reference and does two cross-correlations per inverse
+  FFT (real and imaginary parts): 3 inverse FFTs instead of 6, same values.
+* On 60 Andøya TM scenes, 58 got the same status and shift as before; the other two were weak
+  "no match" cases.
+
 ## Clear-sky screening of the AOI before the download
 
 * `extract_landsat()` and `extract_sentinel2()` read the QA band (QA_PIXEL; Sentinel-2 SCL at 20 m) of

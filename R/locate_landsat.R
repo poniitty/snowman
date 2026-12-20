@@ -64,12 +64,15 @@
 #'   recorded.
 #' @param workers Parallel R processes.
 #' @param force Check scenes again that have a status.
+#' @param group_days,group_size Scenes are checked in groups of up to `group_size` scenes within the same
+#'   `group_days` days of the year, which share their references and control (read and prepared once
+#'   per group; the references are the ones nearest to the group's middle day).
 #' @return The scene table with the geolocation columns, invisibly.
 #' @export
 locate_landsat <- function(image_df = NULL, site_name, base_landsat_dir, sensors = c("LT04", "LT05"),
                            max_shift_frac = 1 / 3, local_px = 3, z_min = 8, z_agree = 5, z_strong = 20,
                            z_control = 12, min_clear = 0.4, ref_days = 20, max_refs = 30, redownload = TRUE,
-                           workers = 1, force = FALSE) {
+                           workers = 1, force = FALSE, group_days = 5, group_size = 8) {
   site_dir <- file.path(base_landsat_dir, site_name)
   img_dir <- file.path(site_dir, "imagery"); pred_dir <- file.path(site_dir, "predictors")
   final_file <- file.path(img_dir, "lss_final.csv")
@@ -97,22 +100,34 @@ locate_landsat <- function(image_df = NULL, site_name, base_landsat_dir, sensors
                                     crs = terra::crs(tmpl)), "EPSG:4326")
   ll <- terra::crds(cen)[1, ]
   sp <- landsat_sun(lss$file, ll[[1]], ll[[2]])
-  jobs <- lapply(cand, function(k) {
-    d <- abs(((doy[refs_ok] - doy[k] + 182) %% 365) - 182)
+  # Scenes are checked in groups of up to `group_size` scenes of the same `group_days` days of the year,
+  # which share their references: the reference scenes (nearest in day of the year to the group's
+  # middle day) are read, the fingerprint and its FFTs made and the control tested once per group.
+  bin <- (doy[cand] - 1) %/% group_days
+  grp <- split(cand, bin)
+  grp <- unlist(lapply(grp, function(g) split(g, ceiling(seq_along(g) / group_size))), recursive = FALSE)
+  jobs <- lapply(grp, function(ks) {
+    mid <- round(mean(doy[ks]))
+    d <- abs(((doy[refs_ok] - mid + 182) %% 365) - 182)
     w <- refs_ok[d <= ref_days]
     w <- w[order(d[d <= ref_days])][seq_len(min(max_refs, length(w)))]
     # control: the clearest of the five references nearest in day of the year
     cl <- if ("clear_proportion" %in% names(lss)) lss$clear_proportion[w] else rep(1, length(w))
     ctrl <- if (length(w)) which.max(replace(cl, seq_along(cl) > 5, -Inf)) else NA_integer_
-    list(file = file.path(img_dir, lss$file[k]), sun_elev = sp$elev[k], sun_az = sp$az[k],
+    list(files = file.path(img_dir, lss$file[ks]), sun_elev = sp$elev[ks], sun_az = sp$az[ks],
          refs = file.path(img_dir, lss$file[w]), ref_odd = year[w] %% 2 == 1, control = ctrl,
          ctrl_elev = if (length(w)) sp$elev[w[ctrl]] else NA, ctrl_az = if (length(w)) sp$az[w[ctrl]] else NA)
   })
   message("Checking the geolocation of ", length(cand), " scene(s) (", paste(sensors, collapse = ", "),
-          "): shifts up to ", max_lag, " px (", round(max_lag * terra::res(tmpl)[1] / 1000, 1), " km)")
-  res <- run_workers(jobs, locate_scene, workers, dem_file = dem_file, esaw_file = file.path(pred_dir, "ESAW.tif"),
+          ") in ", length(jobs), " group(s): shifts up to ", max_lag, " px (",
+          round(max_lag * terra::res(tmpl)[1] / 1000, 1), " km)")
+  t0 <- Sys.time()
+  res <- run_workers(jobs, locate_group, workers, dem_file = dem_file, esaw_file = file.path(pred_dir, "ESAW.tif"),
                      max_lag = max_lag, local_px = local_px, z_min = z_min, z_agree = z_agree, z_strong = z_strong,
                      z_control = z_control, min_clear = min_clear)
+  message(sprintf("  searched in %.1f min", as.numeric(difftime(Sys.time(), t0, units = "mins"))))
+  res <- unlist(lapply(res, function(x) split(x, seq_len(nrow(x)))), recursive = FALSE)
+  cand <- unlist(grp)
   tab <- do.call(rbind, lapply(seq_along(res), function(i) data.frame(file = lss$file[cand[i]], tier = tier[cand[i]], res[[i]])))
   tab$status[tab$status == "no match" & tab$tier == "T1"] <- "no match, Tier 1 kept"
 
@@ -189,35 +204,54 @@ landsat_sun <- function(files, lon, lat) {
 # Internal: masked normalised cross-correlation of A and B (matrices, NA = no data) for every shift up to
 # max_lag: R[dy, dx] (rows: dy = -max_lag..max_lag) = cor(A(r, c), B(r + dy, c + dx)) over the cells
 # where both have data; NA where fewer than min_n cells overlap. Zero-padded FFTs (no wrap-around).
-ncc_fft <- function(A, B, max_lag, min_n = 1500) {
+ncc_fft <- function(A, B, max_lag, min_n = 1500, prepA = NULL) {
   nr <- nrow(A); nc <- ncol(A)
   P <- stats::nextn(nr + max_lag + 1); Q <- stats::nextn(nc + max_lag + 1)
   pad <- function(m) { o <- matrix(0, P, Q); o[seq_len(nr), seq_len(nc)] <- m; o }
-  ma <- !is.na(A); mb <- !is.na(B); A[!ma] <- 0; B[!mb] <- 0
   F <- function(m) stats::fft(pad(m))
-  fMA <- Conj(F(ma * 1)); fA <- Conj(F(A)); fA2 <- Conj(F(A^2))
+  if (is.null(prepA)) prepA <- ncc_prep(A, max_lag)
+  mb <- !is.na(B); B[!mb] <- 0
   fMB <- F(mb * 1); fB <- F(B); fB2 <- F(B^2)
+  fMA <- prepA$fMA; fA <- prepA$fA; fA2 <- prepA$fA2
   lag <- -max_lag:max_lag; iy <- (lag %% P) + 1; ix <- (lag %% Q) + 1
-  xc <- function(fp, fq) Re(stats::fft(fp * fq, inverse = TRUE))[iy, ix] / (P * Q)
-  n <- round(xc(fMA, fMB)); Sa <- xc(fA, fMB); Sb <- xc(fMA, fB)
-  num <- xc(fA, fB) - Sa * Sb / n
-  den <- sqrt(pmax(xc(fA2, fMB) - Sa^2 / n, 0) * pmax(xc(fMA, fB2) - Sb^2 / n, 0))
+  # the cross-correlations are real, so two of them are taken from one inverse FFT (real and imaginary
+  # parts): 3 inverse FFTs instead of 6
+  xc2 <- function(f1, f2) {
+    z <- stats::fft(f1 + 1i * f2, inverse = TRUE)[iy, ix] / (P * Q)
+    list(Re(z), Im(z))
+  }
+  a <- xc2(fMA * fMB, fA * fMB); n <- round(a[[1]]); Sa <- a[[2]]
+  b <- xc2(fMA * fB, fA * fB); Sb <- b[[1]]; AB <- b[[2]]
+  c2 <- xc2(fA2 * fMB, fMA * fB2)
+  num <- AB - Sa * Sb / n
+  den <- sqrt(pmax(c2[[1]] - Sa^2 / n, 0) * pmax(c2[[2]] - Sb^2 / n, 0))
   R <- num / den
   R[n < min_n | !is.finite(R)] <- NA
   R
 }
 
-# Internal: one scene against its references (runs on workers; base R and terra only). A control scene
-# (a reference scene of another sensor, in place, near the same day of the year) is tested the same way:
-# it shows whether the references can recognise a scene of that season at all.
-locate_scene <- function(job, dem_file, esaw_file, max_lag, local_px, z_min, z_agree, z_strong, z_control,
+# Internal: the FFTs of a reference A for ncc_fft() (the same reference is used for many scenes)
+ncc_prep <- function(A, max_lag) {
+  nr <- nrow(A); nc <- ncol(A)
+  P <- stats::nextn(nr + max_lag + 1); Q <- stats::nextn(nc + max_lag + 1)
+  pad <- function(m) { o <- matrix(0, P, Q); o[seq_len(nr), seq_len(nc)] <- m; o }
+  ma <- !is.na(A); A[!ma] <- 0
+  list(fMA = Conj(stats::fft(pad(ma * 1))), fA = Conj(stats::fft(pad(A))), fA2 = Conj(stats::fft(pad(A^2))))
+}
+
+# Internal: a group of scenes near the same day of the year against their shared references (runs on
+# workers; base R and terra only). The references (terrain, water, the fingerprint of the reference
+# scenes with the control left out) and their FFTs are prepared once per group, and the control scene
+# (a reference scene of another sensor, in place, near the same day of the year) is tested once: it shows
+# whether the references can recognise a scene of that season at all. Returns one row per scene.
+locate_group <- function(job, dem_file, esaw_file, max_lag, local_px, z_min, z_agree, z_strong, z_control,
                          min_clear) {
-  empty <- function(status = "unverified", note = NA_character_)
+  empty <- function(i, status = "unverified", note = NA_character_)
     data.frame(status = status, dx = 0L, dy = 0L, z = NA_real_, support = 0L, clear = NA_real_, snow = NA_real_,
-               sun_elev = round(job$sun_elev, 1), z_terrain = NA_real_, z_water = NA_real_, z_fingerprint = NA_real_,
+               sun_elev = round(job$sun_elev[i], 1), z_terrain = NA_real_, z_water = NA_real_, z_fingerprint = NA_real_,
                z_control = NA_real_, quadrants = note)
-  tryCatch({
-    im <- terra::rast(job$file)
+  setup <- tryCatch({
+    im <- terra::rast(job$files[1])
     nr <- terra::nrow(im); nc <- terra::ncol(im)
     mat <- function(v) matrix(v, nr, nc, byrow = TRUE)
     hp <- function(m) {
@@ -247,6 +281,7 @@ locate_scene <- function(job, dem_file, esaw_file, max_lag, local_px, z_min, z_a
     if (!terra::compareGeom(wa, im, stopOnError = FALSE)) wa <- terra::resample(wa, im, method = "bilinear")
     W <- mat(terra::values(wa, mat = FALSE)); Wh <- hp(W)
     water_ok <- stats::sd(W, na.rm = TRUE) > 0.05
+    Wprep <- if (water_ok) ncc_prep(Wh, max_lag) else NULL
     shade <- function(elev, az) {
       zz <- (90 - elev) * pi / 180; a <- az * pi / 180
       hp(mat(terra::values(cos(zz) * cos(sl) + sin(zz) * sin(sl) * cos(a - as), mat = FALSE)))
@@ -276,7 +311,9 @@ locate_scene <- function(job, dem_file, esaw_file, max_lag, local_px, z_min, z_a
         ref <- q$s / q$n; ref[q$n < 3] <- NA
         ro <- q$so / q$no; re <- q$se / q$ne; ro[q$no < 1] <- NA; re[q$ne < 1] <- NA
         rel <- suppressWarnings(stats::cor(as.vector(hp(mat(ro))), as.vector(hp(mat(re))), use = "complete.obs"))
-        if (is.finite(rel) && rel >= 0.3 && stats::sd(ref, na.rm = TRUE) > 0.02) fp_ref[[f]] <- list(A = hp(mat(ref)), w = rel^2)
+        if (is.finite(rel) && rel >= 0.3 && stats::sd(ref, na.rm = TRUE) > 0.02) {
+          A <- hp(mat(ref)); fp_ref[[f]] <- list(A = A, w = rel^2, prep = ncc_prep(A, max_lag))
+        }
       }
     }
     # standardised correlation surfaces of one scene against every informative reference
@@ -286,15 +323,15 @@ locate_scene <- function(job, dem_file, esaw_file, max_lag, local_px, z_min, z_a
       xb[!S$clear] <- NA
       out$terrain <- list(A = shade(elev, az), B = hp(mat(xb)))
       nb <- -S$n; nb[!S$clear | S$snow] <- NA
-      if (water_ok && sum(!is.na(nb)) >= 1500) out$water <- list(A = Wh, B = hp(mat(nb)))
+      if (water_ok && sum(!is.na(nb)) >= 1500) out$water <- list(A = Wh, B = hp(mat(nb)), prep = Wprep)
       fpl <- list()
       for (f in names(fp_ref)) {
         sc <- S[[f]]; sc[!S$clear | (f == "ndvi" & S$snow)] <- NA
-        if (sum(!is.na(sc)) >= 1500) fpl[[f]] <- list(A = fp_ref[[f]]$A, B = hp(mat(sc)), w = fp_ref[[f]]$w)
+        if (sum(!is.na(sc)) >= 1500) fpl[[f]] <- list(A = fp_ref[[f]]$A, B = hp(mat(sc)), w = fp_ref[[f]]$w, prep = fp_ref[[f]]$prep)
       }
-      for (k in names(out)) out[[k]]$R <- ncc_fft(out[[k]]$A, out[[k]]$B, max_lag)
+      for (k in names(out)) out[[k]]$R <- ncc_fft(out[[k]]$A, out[[k]]$B, max_lag, prepA = out[[k]]$prep)
       if (length(fpl)) {
-        Rs <- lapply(fpl, function(x) ncc_fft(x$A, x$B, max_lag)); w <- vapply(fpl, `[[`, 0, "w")
+        Rs <- lapply(fpl, function(x) ncc_fft(x$A, x$B, max_lag, prepA = x$prep)); w <- vapply(fpl, `[[`, 0, "w")
         Rf <- Reduce(`+`, Map(function(R, w) { R[is.na(R)] <- 0; w * R }, Rs, w)) / sum(w)
         Rf[Reduce(`&`, lapply(Rs, is.na))] <- NA
         out$fingerprint <- list(R = Rf, parts = fpl[[which.max(w)]])
@@ -309,10 +346,7 @@ locate_scene <- function(job, dem_file, esaw_file, max_lag, local_px, z_min, z_a
     lag <- -max_lag:max_lag; c0 <- max_lag + 1
     combine <- function(sf) Reduce(`+`, lapply(sf, function(x) { z <- x$Z; z[is.na(z)] <- 0; z })) / sqrt(length(sf))
 
-    S <- read_sc(job$file)
-    out <- empty()
-    out$clear <- round(S$clear_share, 3); out$snow <- round(S$snow_share, 3)
-    # control: how well do the references recognise an in-place scene of this season?
+    # control: how well do the references recognise an in-place scene of this season? (once per group)
     zc <- NA_real_
     if (!is.na(ctrl)) {
       C <- read_sc(refs[ctrl])
@@ -321,9 +355,18 @@ locate_scene <- function(job, dem_file, esaw_file, max_lag, local_px, z_min, z_a
         if (length(sc)) { Zc <- combine(sc); near <- abs(row(Zc) - c0) <= local_px & abs(col(Zc) - c0) <= local_px; zc <- max(Zc[near]) }
       }
     }
+    NULL
+  }, error = function(e) conditionMessage(e))
+  if (is.character(setup))
+    return(do.call(rbind, lapply(seq_along(job$files), function(i) empty(i, note = paste("error:", setup)))))
+
+  one <- function(i) tryCatch({
+    S <- read_sc(job$files[i])
+    out <- empty(i)
+    out$clear <- round(S$clear_share, 3); out$snow <- round(S$snow_share, 3)
     out$z_control <- round(zc, 1)
     if (sum(S$clear) < 1500) return(out)
-    sf <- surfaces(S, job$sun_elev, job$sun_az)
+    sf <- surfaces(S, job$sun_elev[i], job$sun_az[i])
     if (!length(sf)) return(out)
     for (k in names(sf)) out[[paste0("z_", k)]] <- round(max(sf[[k]]$Z, na.rm = TRUE), 1)
     Z <- combine(sf)
@@ -380,7 +423,8 @@ locate_scene <- function(job, dem_file, esaw_file, max_lag, local_px, z_min, z_a
       if (far && confirmed && isFALSE(quad_ok)) "no match" else
       if (no_peak && recognisable) "no match" else "unverified"
     out
-  }, error = function(e) empty(note = paste("error:", conditionMessage(e))))
+  }, error = function(e) empty(i, note = paste("error:", conditionMessage(e))))
+  do.call(rbind, lapply(seq_along(job$files), one))
 }
 
 # Internal: download every WRS row of a scene's acquisition again so that the content that lies dx
@@ -433,10 +477,10 @@ run_workers <- function(xs, fun, workers = 1, ...) {
   if (workers == 1) return(lapply(xs, fun, ...))
   environment(fun) <- globalenv()
   helper <- new.env(parent = globalenv())
-  f <- ncc_fft; environment(f) <- globalenv(); assign("ncc_fft", f, envir = helper)
+  for (nm in c("ncc_fft", "ncc_prep")) { f <- get(nm); environment(f) <- globalenv(); assign(nm, f, envir = helper) }
   cl <- parallel::makeCluster(workers)
   on.exit(parallel::stopCluster(cl), add = TRUE)
-  parallel::clusterExport(cl, "ncc_fft", envir = helper)
+  parallel::clusterExport(cl, c("ncc_fft", "ncc_prep"), envir = helper)
   parallel::clusterEvalQ(cl, { requireNamespace("terra", quietly = TRUE); NULL })
   parallel::parLapplyLB(cl, xs, fun, ...)
 }
