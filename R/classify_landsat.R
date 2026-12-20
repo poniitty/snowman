@@ -80,6 +80,7 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
       dplyr::filter(!file %in% tifs)
   }
   
+  image_df <- present_scenes(image_df, file.path(base_landsat_dir, site_name, "imagery"), "classifying")
   if(nrow(image_df) == 0 & !force){
     message("All imagery classified previously!")
     return(NULL)

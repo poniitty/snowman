@@ -643,7 +643,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
       grid <- s2_grid(it_obj, aoi, epsg)
       qa_url <- function(x) make_vsicurl_url_s2(x$assets$SCL$href)
       screen <- screen_acquisitions(feats, acq_items, qa_url, qa_class_s2, grid$exte, 20, sf::st_crs(aoi)$wkt,
-                                    label = "tile")
+                                    label = "tile", prio = itst$area[match(ids_new, itst$.item_id)])
       kp <- strsplit(as.character(excl_groups), "_")
       open_acq <- unique(vapply(kp, function(z) if (length(z) >= 4) paste(z[1], z[3], z[4], sep = "_") else NA_character_,
                                 character(1)))
@@ -900,6 +900,7 @@ process_features_in_parallel_s2 <- function(it_obj, area_sentinel2_dir, aoi, wor
   # itself (not from one tile, which may cover only part of the AOI); only the
   # pixel alignment is taken from a tile.
   Sys.setenv(GDAL_HTTP_MAX_RETRY = http_retries, GDAL_HTTP_RETRY_DELAY = http_retry_delay)
+  cloud_gdal_env()
   grid <- s2_grid(it_obj, aoi, epsg)
   exte_vals <- grid$exte; reso_val <- grid$reso
 
@@ -927,6 +928,7 @@ process_feature_s2 <- function(ft, area_sentinel2_dir, aoi, exte, reso,
     paste0("/vsicurl", "?pc_url_signing=yes", "&pc_collection=sentinel-2-l2a", "&url=", base_url)
   }
   Sys.setenv(GDAL_HTTP_MAX_RETRY = http_retries, GDAL_HTTP_RETRY_DELAY = http_retry_delay)
+  cloud_gdal_env()
   # terra judges free memory from the whole node, not the job's limit: with many workers each
   # holding whole 10 m scenes in memory, R sessions were killed. Larger rasters go via temporary files.
   terra::terraOptions(memmax = 1)

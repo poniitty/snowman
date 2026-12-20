@@ -188,6 +188,8 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
     dir.create(predictor_dir)
   }
   
+  image_df <- present_scenes(image_df, file.path(base_landsat_dir, site_name, "imagery"), "making the predictors")
+  if (!nrow(image_df)) stop("No images of image_df in ", file.path(base_landsat_dir, site_name, "imagery"), call. = FALSE)
   # Read the first raster file to get the EPSG code
   r <- terra::rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", image_df$file[1]))
   epsg <- sf::st_crs(r)$epsg

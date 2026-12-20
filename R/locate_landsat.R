@@ -388,7 +388,7 @@ locate_scene <- function(job, dem_file, esaw_file, max_lag, local_px, z_min, z_a
 # the scene's image (its classification is deleted, so that it is classified again)
 relocate_scene <- function(file, dx, dy, img_dir, tmpl) {
   reso <- terra::res(tmpl)[1]
-  e <- as.vector(terra::ext(tmpl))                       # xmin, xmax, ymin, ymax
+  e <- unname(as.vector(terra::ext(tmpl)))               # xmin, xmax, ymin, ymax (unnamed: c(xmin = e[1]) would be "xmin.xmin")
   offset <- c(dx * reso, -dy * reso)                     # map units: east, north
   p <- strsplit(file, "_")[[1]]
   sat_map <- c(LT04 = "landsat-4", LT05 = "landsat-5", LE07 = "landsat-7", LC08 = "landsat-8", LC09 = "landsat-9")

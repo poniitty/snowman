@@ -264,6 +264,12 @@ extract_landsat <- function(aoi,
   # --- 6. CHECK RASTERS (FUTURE APPLY) ---
   # Unreadable images are deleted; they are not recorded as rejected, so they are
   # downloaded again on the next run.
+  t_step <- Sys.time()
+  step_done <- function(what) {
+    message(sprintf("  %s: %.1f min", what, as.numeric(difftime(Sys.time(), t_step, units = "mins"))))
+    t_step <<- Sys.time()
+  }
+  message("Checking ", nrow(lss), " new image(s) with ", pw, " worker(s)")
   img_remove <- future.apply::future_lapply(
     lss$file,
     check_raster,
@@ -273,6 +279,7 @@ extract_landsat <- function(aoi,
     future.scheduling = 5
   ) %>% unlist()
   gc()
+  step_done("readability check")
   if (length(img_remove) > 0) {
     message(length(img_remove), " unreadable image(s) deleted; they are downloaded again on the next run")
     unlink(file.path(area_landsat_dir, img_remove))
@@ -300,6 +307,7 @@ extract_landsat <- function(aoi,
       lss <- lss %>% filter(!file %in% lss_dd$file[2:nrow(lss_dd)])
       if (ii %% 50 == 0) gc(verbose = FALSE)
     }
+    step_done("mosaicking")
   }
 
   # --- 8. CALC COVERAGES (FUTURE APPLY) ---
@@ -312,6 +320,7 @@ extract_landsat <- function(aoi,
     future.scheduling = 5
   ) %>% bind_rows()
   gc()
+  step_done("coverages")
 
   lss <- full_join(lss %>% select(-ends_with("proportion")), lccs, by = "file")
 
@@ -378,7 +387,10 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
   short <- setNames(names(sat_map), sat_map)
 
   # Search (all pages, retried if the API is busy)
+  t_search <- Sys.time()
   it_obj <- stac_search_all("landsat-c2-l2", aoi, start_date, end_date)
+  message(sprintf("Catalogue search: %d item(s) in %.1f min", length(it_obj$features),
+                  as.numeric(difftime(Sys.time(), t_search, units = "mins"))))
 
   # scene group of a catalogue item, in the same form as group_from_file()
   feat_group <- function(x) {
@@ -428,8 +440,20 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     grid <- landsat_grid(it_obj, aoi, epsg)
     acq_items <- vapply(it_obj$features, feat_group, character(1))
     qa_url <- function(x) make_vsicurl_url(x$assets$qa_pixel$href)
+    # catalogue overlap of each row with the AOI: the row covering most is read first
+    s2_old <- sf::sf_use_s2()
+    prio <- tryCatch(suppressMessages(suppressWarnings({
+      sf::sf_use_s2(FALSE)
+      fp <- sf::st_make_valid(items_as_sf(it_obj))
+      a <- sf::st_geometry(sf::st_transform(aoi, sf::st_crs(fp)))
+      vapply(seq_len(nrow(fp)), function(i) {
+        g <- sf::st_intersection(sf::st_geometry(fp)[i], a)
+        if (length(g)) sum(as.numeric(sf::st_area(g))) else 0
+      }, numeric(1))
+    })), error = function(e) NULL, finally = suppressMessages(sf::sf_use_s2(s2_old)))
+    if (!is.null(prio) && length(prio) != length(it_obj$features)) prio <- NULL
     screen <- screen_acquisitions(it_obj$features, acq_items, qa_url, qa_class_landsat, grid$exte, grid$reso,
-                                  sf::st_crs(aoi)$wkt, label = "WRS row")
+                                  sf::st_crs(aoi)$wkt, label = "WRS row", prio = prio)
     open_acq <- unique(vapply(strsplit(excl_scenes, "_"), function(z) paste(z[1], substr(z[2], 1, 3), z[3], sep = "_"),
                               character(1)))
     screen$keep <- !screen$ok | screen$acq %in% open_acq | screen$clear >= min_clear
@@ -593,6 +617,7 @@ process_features_in_parallel <- function(it_obj, area_landsat_dir, aoi, workers,
 
   # 1. Grid template (see landsat_grid())
   Sys.setenv(GDAL_HTTP_MAX_RETRY = http_retries, GDAL_HTTP_RETRY_DELAY = http_retry_delay)
+  cloud_gdal_env()
   grid <- landsat_grid(it_obj, aoi, epsg)
 
   # 2. Parallel downloads with retry rounds (workers: the plan set in extract_landsat)
@@ -666,6 +691,7 @@ process_feature <- function(ft, area_landsat_dir, aoi, exte, reso,
   }
   # GDAL retries throttled / failed HTTP requests itself before an attempt fails
   Sys.setenv(GDAL_HTTP_MAX_RETRY = http_retries, GDAL_HTTP_RETRY_DELAY = http_retry_delay)
+  cloud_gdal_env()
 
   nm <- paste0(paste(str_split(ft$id, "_")[[1]][1:4], collapse = "_"), "_",
                gsub("-", "", substr(ft$properties$created, 1, 10)), "_",

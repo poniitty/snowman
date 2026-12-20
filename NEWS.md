@@ -16,6 +16,23 @@
   downloaded images are checked once more with the same measure (`min_clear`).
 * With `max_per_month` (Sentinel-2), acquisitions are ranked by the clear share of the AOI instead of
   the catalogue cloud cover.
+* Faster screening: the tiles of an acquisition are read largest catalogue overlap first, and reading
+  stops once the AOI is covered with data (a second WRS row is read only where the first leaves a gap).
+* GDAL settings for cloud-optimised GeoTIFFs over HTTP in every worker (screening and downloads): no
+  directory listing and no probes for side-car files on opening a file, the header read in one
+  request, HTTP/2 multiplexing (GDAL_DISABLE_READDIR_ON_OPEN, CPL_VSIL_CURL_ALLOWED_EXTENSIONS,
+  GDAL_INGESTED_BYTES_AT_OPEN, GDAL_HTTP_MERGE_CONSECUTIVE_RANGES, GDAL_HTTP_MULTIPLEX). Values set by
+  the user are kept.
+* `extract_landsat()` reports the time of the catalogue search, the checks, mosaicking and coverages.
+
+## Fixes
+
+* `locate_landsat()`: every relocation failed with "!anyNA(x) is not TRUE" (the AOI box of the
+  relocated download had named extent values, `c(xmin = e[1])` giving "xmin.xmin"), so scenes found
+  displaced were dropped as "relocation failed" instead of being downloaded again at their true place.
+* `calc_predictors()` and `classify_landsat()` leave out (with a message) scenes of `image_df` whose
+  images are gone, e.g. Tier 2 scenes moved away by `locate_landsat()`, instead of stopping with "file
+  does not exist". Use the table that `locate_landsat()` returns (or `search_image_df()`).
 
 ## Faster snow variables
 

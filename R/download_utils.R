@@ -367,7 +367,8 @@ qa_class_s2 <- function(v) {
 
 # One acquisition: read the QA band of each of its tiles on the AOI grid and decide. Self-contained
 # (runs on parallel workers). `urls`: vsicurl URLs of the QA band per tile; `ids`: item ids.
-screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retries = 3) {
+screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retries = 3, prio = NULL) {
+  cloud_gdal_env()
   template <- terra::rast(extent = terra::ext(exte), resolution = reso, crs = crs_wkt)
   n <- terra::ncell(template)
   read1 <- function(u) {
@@ -386,20 +387,20 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
     }
     NULL
   }
-  C <- lapply(urls, read1)
-  if (any(vapply(C, is.null, logical(1)))) {
-    return(list(ok = FALSE, ids = ids, need = ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_))
-  }
-  nvalid <- vapply(C, function(x) sum(x > 0L), numeric(1))
-  ord <- order(-nvalid)
+  # tiles in order of their catalogue overlap with the AOI (largest first); reading stops once the AOI
+  # is covered with data, so a second row or tile is read only where the first leaves a gap
+  ord <- if (is.null(prio)) seq_along(urls) else order(-prio)
   covered <- rep(FALSE, n); clear <- rep(FALSE, n); need <- character(0)
   for (j in ord) {
-    add <- C[[j]] > 0L & !covered
+    x <- read1(urls[j])
+    if (is.null(x)) return(list(ok = FALSE, ids = ids, need = ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_))
+    add <- x > 0L & !covered
     if (sum(add) >= max(1, 0.001 * n)) {
       need <- c(need, ids[j])
-      covered <- covered | C[[j]] > 0L
-      clear <- clear | C[[j]] == 2L
+      covered <- covered | x > 0L
+      clear <- clear | x == 2L
     }
+    if (mean(covered) >= 0.999) break
   }
   list(ok = TRUE, ids = ids, need = need, fill = mean(!covered), cloud = mean(covered & !clear), clear = mean(clear))
 }
@@ -407,11 +408,12 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
 # All acquisitions, in parallel (the current future plan) and in batches. features: STAC items;
 # acq: acquisition key per item; qa_url: function(item) -> vsicurl URL of its QA band. Returns a data
 # frame per acquisition (acq, ok, fill, cloud, clear) with attribute "need": ids of the tiles needed.
-screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt, label = "scene") {
+screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt, label = "scene", prio = NULL) {
   ids <- vapply(features, function(x) as.character(x$id), character(1))
   urls <- vapply(features, function(x) tryCatch(qa_url(x), error = function(e) NA_character_), character(1))
   groups <- split(seq_along(features), acq)
-  jobs <- lapply(groups, function(ix) list(urls = urls[ix], ids = ids[ix]))
+  if (is.null(prio)) prio <- rep(0, length(features))
+  jobs <- lapply(groups, function(ix) list(urls = urls[ix], ids = ids[ix], prio = prio[ix]))
   n_workers <- future::nbrOfWorkers()
   bsize <- max(20L, 8L * n_workers)
   batches <- split(seq_along(jobs), ceiling(seq_along(jobs) / bsize))
@@ -421,7 +423,7 @@ screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt,
   for (bi in seq_along(batches)) {
     ix <- batches[[bi]]
     rb <- tryCatch(future.apply::future_lapply(jobs[ix], function(j)
-      screen_one_acquisition(j$urls, j$ids, cls, exte, reso, crs_wkt), future.seed = TRUE,
+      screen_one_acquisition(j$urls, j$ids, cls, exte, reso, crs_wkt, prio = j$prio), future.seed = TRUE,
       future.packages = "terra", future.scheduling = 1), error = function(e) NULL)
     if (is.null(rb)) rb <- lapply(jobs[ix], function(j)    # a worker stopped: these are not screened
       list(ok = FALSE, ids = j$ids, need = j$ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_))
@@ -435,4 +437,33 @@ screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt,
                     clear = vapply(res, `[[`, numeric(1), "clear"), stringsAsFactors = FALSE)
   attr(out, "need") <- unlist(lapply(res, `[[`, "need"))
   out
+}
+
+# Internal: GDAL settings for reading cloud-optimised GeoTIFFs over HTTP (set in each worker before
+# the first read). Without them, every file opened makes extra requests: a directory listing and
+# probes for side-car files (.aux.xml, .ovr, .msk) that do not exist on the Planetary Computer, and the
+# header is read in small pieces. Values already set by the user are kept.
+cloud_gdal_env <- function() {
+  opts <- c(GDAL_DISABLE_READDIR_ON_OPEN = "EMPTY_DIR",
+            CPL_VSIL_CURL_ALLOWED_EXTENSIONS = ".tif,.TIF,.tiff,.TIFF",
+            GDAL_INGESTED_BYTES_AT_OPEN = "65536",
+            GDAL_HTTP_MERGE_CONSECUTIVE_RANGES = "YES",
+            GDAL_HTTP_MULTIPLEX = "YES",
+            GDAL_HTTP_VERSION = "2",
+            VSI_CACHE = "TRUE")
+  set <- opts[Sys.getenv(names(opts)) == ""]
+  if (length(set)) do.call(Sys.setenv, as.list(set))
+  invisible(NULL)
+}
+
+# Internal: the scenes of a scene table whose images are in the imagery folder. A table kept from an
+# earlier step can list scenes that are gone since (moved away by locate_landsat(), deleted); they are
+# left out with a message instead of stopping the step.
+present_scenes <- function(image_df, image_dir, what = "continuing") {
+  if (!nrow(image_df)) return(image_df)
+  ok <- file.exists(file.path(image_dir, image_df$file))
+  if (any(!ok)) message(sum(!ok), " scene(s) of image_df have no image in ", image_dir,
+                        " (e.g. dropped by locate_landsat()); ", what, " without them. Read the current table with ",
+                        "search_image_df() or use the table that locate_landsat() returns.")
+  image_df[ok, , drop = FALSE]
 }
