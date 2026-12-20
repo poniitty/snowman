@@ -29,10 +29,10 @@
 #' @param months A numeric vector representing the months to include (default is all months, so 1:12).
 #' @param sats A character vector of satellites (default all, c("S2A", "S2B", "S2C"); Sentinel-2C replaced
 #' Sentinel-2A in routine operations in 2025).
-#' @param minclouds Maximum catalogue cloud cover (%) of a scene (default 50). It is judged per
-#' acquisition (one satellite pass): when one of the tiles of an acquisition passes, all its tiles
-#' needed to cover the AOI are downloaded, so that an AOI on a tile border is not left half empty. The
-#' cloudiness of the AOI itself is then checked from the downloaded image (`min_clear`).
+#' @param minclouds Optional maximum catalogue cloud cover (%) of the whole tile (default NULL: not
+#' used). The catalogue value describes the whole 110 km tile, not the AOI, so the SCL screening
+#' (`min_clear`) is the better filter; `minclouds` only makes the screening faster by skipping scenes
+#' beforehand. It is judged per acquisition: when one of its tiles passes, all of them are kept.
 #' @param base_sentinel2_dir A character string representing the base directory for Sentinel-2 imagery.
 #' @param workers Number of parallel workers for the downloads. Downloads are network-bound, so more
 #' workers than cores helps (e.g. twice the cores).
@@ -50,17 +50,24 @@
 #' @param http_retries,http_retry_delay GDAL's own retries of failed HTTP requests and the initial
 #' delay in seconds (GDAL_HTTP_MAX_RETRY, GDAL_HTTP_RETRY_DELAY).
 #' @param groups Optional character vector of scene groups `"<sat>_<tile>_<yyyymmdd>"` (e.g.
-#' `"S2A_T33WXR_20170903"`): only these scenes are downloaded (still subject to `minclouds`, so use
-#' `minclouds = 101` to get them regardless of cloud cover). The search period is then the range of
+#' `"S2A_T33WXR_20170903"`): only these scenes are downloaded (not screened for clear sky; subject to
+#' `minclouds` if given). The search period is then the range of
 #' their dates. Used e.g. to download the scenes of labelled training data.
 #' @param max_per_month Optional maximum number of scenes per calendar month (over all years of the
 #' period). Scenes covering at least 95\% of the AOI are preferred, then those with the lowest
 #' catalogue cloud cover. Scenes already known for the site count towards the maximum, so a re-run
 #' does not add more. Used to limit the data volume, e.g. for the monthly median images of
 #' [calc_predictors_s2()]. NULL (default) = no limit.
-#' @param min_clear Images whose clear proportion (no fill, no cloud) is below this are deleted and
-#' recorded as rejected (default 0.1). With 0, only images without any data are rejected
-#' (e.g. to keep cloudy scenes of training data).
+#' @param min_clear Minimum clear proportion of the AOI (default 0.05). Before anything else is
+#' downloaded, the SCL band of every tile of every acquisition (one satellite pass) is read for the AOI
+#' only (20 m). Clear = data that is not cloud, cloud shadow or cirrus (SCL 3, 8, 9, 10). An acquisition
+#' with less than `min_clear` of the AOI clear in the mosaic of its tiles is skipped and recorded in
+#' `s2s_rejected.csv`, so it is not checked again on a re-run. From the same SCL data, the tiles needed
+#' to cover the AOI are chosen (each needed tile adds at least 0.1 \% of the AOI with data), and all of
+#' them are downloaded. With `max_per_month`, acquisitions are ranked by this clear proportion. The
+#' downloaded images are checked once more with the same measure. With 0, only images without any
+#' data are rejected (e.g. to keep cloudy scenes of training data); NULL: no screening (check after the
+#' download only, at 0.1).
 #' @param bands Which bands to download:
 #' \itemize{
 #'   \item `"model"` (default): only the bands the classifier needs (see [s2_model_requirements()]): those
@@ -91,7 +98,7 @@ extract_sentinel2 <- function(aoi,
                             end_date = "2024-12-01",
                             months = 1:12,
                             sats = c("S2A", "S2B", "S2C"),
-                            minclouds = 50,
+                            minclouds = NULL,
                             base_sentinel2_dir,
                             workers = 1,
                             data_source = "rstac",
@@ -103,7 +110,7 @@ extract_sentinel2 <- function(aoi,
                             http_retry_delay = 5,
                             groups = NULL,
                             max_per_month = NULL,
-                            min_clear = 0.1,
+                            min_clear = 0.05,
                             bands = "model",
                             model_file = NULL,
                             process_workers = NULL,
@@ -253,12 +260,17 @@ extract_sentinel2 <- function(aoi,
                                aoi = aoi, site_name = site_name, epsg = epsg, excl_groups = known,
                                excl_acq = closed_acq,
                                sats = sats, area_sentinel2_dir = area_sentinel2_dir, minclouds = minclouds,
-                               groups = groups, max_per_month = max_per_month,
+                               min_clear = min_clear, groups = groups, max_per_month = max_per_month,
                                max_retries = max_retries, retry_rounds = retry_rounds, retry_wait = retry_wait,
                                http_retries = http_retries, http_retry_delay = http_retry_delay,
                                bands = bands)
   }
   gc()
+  # acquisitions skipped by the clear-sky screen: recorded as rejected, so they are not checked again
+  if (!is.null(dl$rejected) && nrow(dl$rejected) > 0) {
+    rej_file <- file.path(area_sentinel2_dir, "s2s_rejected.csv")
+    write_csv(dl$rejected, rej_file, append = file.exists(rej_file))
+  }
   write_download_log(dl$log, area_sentinel2_dir)
   report_downloads(dl$log, length(known), area_sentinel2_dir)
   failed <- if (is.null(dl$log)) NULL else dl$log %>% filter(status %in% c("ERROR", "BROKEN"))
@@ -407,7 +419,8 @@ extract_sentinel2 <- function(aoi,
   s2s <- full_join(s2s %>% select(-ends_with("proportion")), s2cs, by = "file")
 
   # Mostly cloudy or empty images are deleted and recorded, so they are not downloaded again
-  rejected <- s2s %>% filter(is.na(clear_proportion) | fill_proportion >= 0.99 | clear_proportion < min_clear)
+  rejected <- s2s %>% filter(is.na(clear_proportion) | fill_proportion >= 0.99 |
+                               clear_proportion < (if (is.null(min_clear)) 0.1 else min_clear))
   if (nrow(rejected) > 0) {
     unlink(file.path(area_sentinel2_dir, rejected$file))
     rej_file <- file.path(area_sentinel2_dir, "s2s_rejected.csv")
@@ -508,11 +521,12 @@ s2_short <- function(platform) {
 extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq = character(0),
                                    sats = c("S2A", "S2B", "S2C"),
                                    start_date, end_date, months = 1:12,
-                                   minclouds, area_sentinel2_dir, workers,
+                                   minclouds = NULL, min_clear = 0.05, area_sentinel2_dir, workers,
                                    groups = NULL, max_per_month = NULL,
                                    max_retries = 5, retry_rounds = 2, retry_wait = 60,
                                    http_retries = 10, http_retry_delay = 5, bands = s2_band_key) {
 
+  rejected_screen <- NULL
   # Search (all pages, retried if the API is busy)
   it_obj <- stac_search_all("sentinel-2-l2a", aoi, start_date, end_date)
 
@@ -546,8 +560,8 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
   # Band selection: the bands of `bands` (reflectance bands + SCL, the Scene Classification Layer = QA
   # equivalent). All bands are resampled to 10 m during download (see process_feature_s2).
   if (length(it_obj$features)) {
-    cc_ok <- vapply(it_obj$features, function(x) as.character(x$id), character(1))[
-      cloud_pass_acq(it_obj$features, feat_acq, minclouds)]
+    all_ids <- vapply(it_obj$features, function(x) as.character(x$id), character(1))
+    cc_ok <- if (is.null(minclouds)) all_ids else all_ids[cloud_pass_acq(it_obj$features, feat_acq, minclouds)]
   } else cc_ok <- character(0)
   it_obj <- it_obj %>%
     items_filter(filter_fn = function(x) { as.character(x$id) %in% cc_ok }) %>%
@@ -562,7 +576,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
 
   if (length(it_obj$features) == 0) {
     print("No new Sentinel-2 scenes to download!")
-    return(list(meta = NULL, log = NULL, props = props))
+    return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
   }
 
   suppressMessages({
@@ -584,10 +598,11 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
 
   if (nrow(itst) == 0) {
     print("No new Sentinel-2 scenes to download!")
-    return(list(meta = NULL, log = NULL, props = props))
+    return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
   }
 
   itst$area <- as.numeric(st_area(itst)) / (1000 * 1000)
+  itst$.aoi_clear <- NA_real_    # clear proportion of the AOI from the screening (below), where known
 
   # Only the tiles needed to cover the AOI: an acquisition's tiles (MGRS tiles overlap, by much more
   # than 10 km near UTM zone edges) are added largest-first, by their catalogue footprints, as long as
@@ -616,10 +631,60 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
     }, logical(1))
     n_old <- sum(!newest)
     if (n_old > 0) message(n_old, " older processing(s) of a tile left out (the newest version of each is used)")
+    # Clear-sky screen of the AOI from the SCL band only (see screen_acquisitions()): the newest copy
+    # of every tile of every acquisition is read for the AOI; the tiles needed are chosen from their data,
+    # and acquisitions with less than `min_clear` of the AOI clear are not downloaded. Acquisitions with
+    # a partial image on disk are completed whatever the sky.
+    screened_acq <- character(0); screened_need <- character(0)
+    if (!is.null(min_clear)) {
+      ids_new <- itst$.item_id[newest]
+      feats <- it_obj$features[match(ids_new, vapply(it_obj$features, function(x) as.character(x$id), character(1)))]
+      acq_items <- vapply(feats, feat_acq, character(1))
+      grid <- s2_grid(it_obj, aoi, epsg)
+      qa_url <- function(x) make_vsicurl_url_s2(x$assets$SCL$href)
+      screen <- screen_acquisitions(feats, acq_items, qa_url, qa_class_s2, grid$exte, 20, sf::st_crs(aoi)$wkt,
+                                    label = "tile")
+      kp <- strsplit(as.character(excl_groups), "_")
+      open_acq <- unique(vapply(kp, function(z) if (length(z) >= 4) paste(z[1], z[3], z[4], sep = "_") else NA_character_,
+                                character(1)))
+      screen$keep <- !screen$ok | screen$acq %in% open_acq | screen$clear >= min_clear
+      rej <- screen[!screen$keep, ]
+      message(sum(!screen$ok), " acquisition(s) could not be checked (downloaded as before); ", nrow(rej),
+              " of ", sum(screen$ok), " checked have less than ", 100 * min_clear, " % of the AOI clear and are skipped")
+      acq_of_id <- setNames(vapply(it_obj$features, feat_acq, character(1)),
+                            vapply(it_obj$features, function(x) as.character(x$id), character(1)))
+      row_acq <- unname(acq_of_id[itst$.item_id])
+      if (nrow(rej)) {
+        rf <- feats[acq_items %in% rej$acq]
+        rejected_screen <- parse_s2_files(tibble(file = vapply(rf, s2_item_file, character(1))), site_name) %>%
+          mutate(.a = match(s2_acq_of_file(file), rej$acq)) %>%
+          transmute(file, date, satid,
+                    fill_proportion = round(rej$fill[.a], 4),
+                    cloud_proportion = round(rej$cloud[.a], 4),
+                    clear_proportion = round(rej$clear[.a], 4)) %>%
+          mutate(across(everything(), as.character))
+      }
+      itst$.aoi_clear <- screen$clear[match(row_acq, screen$acq)]
+      keep_rows <- !row_acq %in% rej$acq
+      itst <- itst[keep_rows, ]; newest <- newest[keep_rows]; acq_id <- acq_id[keep_rows]
+      if (nrow(itst) == 0) {
+        print("No new Sentinel-2 scenes with clear sky over the AOI to download!")
+        return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
+      }
+      screened_acq <- screen$acq[screen$ok & screen$keep]
+      screened_need <- attr(screen, "need")
+      row_acq <- row_acq[keep_rows]
+      # tiles of screened acquisitions: chosen by their data (the footprint rule below is not used)
+      scr_rows <- which(row_acq %in% screened_acq & newest)
+      scr_keep <- scr_rows[itst$.item_id[scr_rows] %in% screened_need]
+    } else {
+      row_acq <- rep(NA_character_, nrow(itst)); scr_keep <- integer(0)
+    }
     geo <- st_geometry(itst)
     suppressMessages(suppressWarnings({
       sf::sf_use_s2(FALSE)
-      keep <- unlist(lapply(split(which(newest), acq_id[newest]), function(ix) {
+      todo <- which(newest & !row_acq %in% screened_acq)
+      keep <- unlist(lapply(split(todo, acq_id[todo]), function(ix) {
         if (length(ix) == 1) return(ix)
         ix <- ix[order(-round(itst$area[ix] / aoi_km2_all, 3), !itst$.epsg_ok[ix])]
         chosen <- ix[1]
@@ -631,6 +696,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
         }
         chosen
       }))
+      keep <- sort(c(keep, scr_keep))
       sf::sf_use_s2(TRUE)
     }))
     n_skip <- sum(newest) - length(keep)
@@ -638,7 +704,11 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
     itst$.epsg_ok <- NULL
     itst$.newest <- newest
     # kept for the check after the download: a catalogue footprint may claim more than the tile has data for
-    itst_skipped <- itst[-keep, ]
+    # (tiles of screened acquisitions not needed by their data are not candidates for the gap check;
+    # older processings of their tiles stay candidates)
+    skip_rows <- setdiff(seq_len(nrow(itst)), keep)
+    skip_rows <- skip_rows[!(row_acq[skip_rows] %in% screened_acq & newest[skip_rows])]
+    itst_skipped <- itst[skip_rows, ]
     it_skipped <- it_obj %>% items_filter(filter_fn = function(x) as.character(x$id) %in% itst_skipped$.item_id)
     itst <- itst[sort(keep), ]
   } else {
@@ -666,7 +736,9 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
       filter(!.known %in% known_acq) %>%
       group_by(.acq) %>%
       summarise(.month = month(ymd_hms(datetime[1])), .year = year(ymd_hms(datetime[1])),
-                .cover = min(1, sum(area) / aoi_km2), .cc = mean(`eo:cloud_cover`, na.rm = TRUE),
+                .cover = min(1, sum(area) / aoi_km2),
+                # cloudiness of the AOI from the screening where known, else the catalogue's of the tiles
+                .cc = if (any(!is.na(.aoi_clear))) 100 * (1 - max(.aoi_clear, na.rm = TRUE)) else mean(`eo:cloud_cover`, na.rm = TRUE),
                 .groups = "drop") %>%
       mutate(.cc = ifelse(is.na(.cc), 100, .cc),
              .covclass = cut(.cover, c(-Inf, 0.5, 0.9, Inf), labels = FALSE)) %>%
@@ -686,7 +758,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
       select(-.acq, -.known)
     if (nrow(itst) == 0) {
       print("No new Sentinel-2 scenes to download (max_per_month reached)!")
-      return(list(meta = NULL, log = NULL, props = props))
+      return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
     }
   }
 
@@ -732,7 +804,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
   # unknown items are partial duplicates of downloaded scenes)
   if (length(it_obj$features) == 0) {
     print("No new Sentinel-2 scenes to download!")
-    return(list(meta = NULL, log = NULL, props = props))
+    return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
   }
   message(length(it_obj$features), " Sentinel-2 scene(s) to download")
 
@@ -798,7 +870,24 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
     left_join(props, by = "file") %>%
     rownames_to_column("id")
 
-  return(list(meta = idsALL, log = res, props = props))
+  return(list(meta = idsALL, log = res, props = props, rejected = rejected_screen))
+}
+
+# Internal: the AOI's 10 m grid; the pixel alignment from a tile's B04 in the target UTM zone.
+# Returns list(exte = c(xmin, xmax, ymin, ymax), reso).
+s2_grid <- function(it_obj, aoi, epsg) {
+  reso_val    <- 10
+  grid_origin <- c(0, 0) # Sentinel-2 UTM grid: pixel corners at 10 m multiples
+  idx <- which(vapply(it_obj$features, item_epsg, numeric(1)) == epsg)
+  if (length(idx) > 0) {
+    tmp_url <- make_vsicurl_url_s2(it_obj$features[[idx[1]]]$assets$B04$href)
+    r_scene <- try(terra::rast(tmp_url), silent = TRUE)
+    if (!inherits(r_scene, "try-error")) {
+      grid_origin <- terra::origin(r_scene)
+      reso_val    <- terra::res(r_scene)[1]
+    }
+  }
+  list(exte = aoi_grid_extent(aoi, epsg, reso_val, grid_origin), reso = reso_val)
 }
 
 #' Internal Function: Parallel Feature Processing (Sentinel-2) with Grid Alignment
@@ -811,19 +900,8 @@ process_features_in_parallel_s2 <- function(it_obj, area_sentinel2_dir, aoi, wor
   # itself (not from one tile, which may cover only part of the AOI); only the
   # pixel alignment is taken from a tile.
   Sys.setenv(GDAL_HTTP_MAX_RETRY = http_retries, GDAL_HTTP_RETRY_DELAY = http_retry_delay)
-  reso_val    <- 10
-  grid_origin <- c(0, 0) # Sentinel-2 UTM grid: pixel corners at 10 m multiples
-  idx <- which(vapply(it_obj$features, item_epsg, numeric(1)) == epsg)
-  if (length(idx) > 0) {
-    # (rstac::assets_url() returns the URLs without asset names, so B04 is taken from the item itself)
-    tmp_url <- make_vsicurl_url_s2(it_obj$features[[idx[1]]]$assets$B04$href)
-    r_scene <- try(terra::rast(tmp_url), silent = TRUE)
-    if (!inherits(r_scene, "try-error")) {
-      grid_origin <- terra::origin(r_scene)
-      reso_val    <- terra::res(r_scene)[1]
-    }
-  }
-  exte_vals <- aoi_grid_extent(aoi, epsg, reso_val, grid_origin)
+  grid <- s2_grid(it_obj, aoi, epsg)
+  exte_vals <- grid$exte; reso_val <- grid$reso
 
   download_rounds(it_obj$features, process_feature_s2,
                   list(area_sentinel2_dir = area_sentinel2_dir, aoi = aoi, exte = exte_vals, reso = reso_val,

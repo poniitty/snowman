@@ -334,3 +334,105 @@ download_dem30 <- function(te, crs_wkt, tmp_dir, collection = "cop-dem-glo-30") 
   names(dem) <- "elevation"
   dem
 }
+
+# ==========================================================================
+# Clear-sky screening of acquisitions over the AOI from their QA band only
+#
+# Before any full download, the QA band of every tile (Landsat WRS row, Sentinel-2 MGRS tile) of an
+# acquisition is read for the AOI alone (a few hundred kB instead of all bands). From it:
+#  * the tiles needed to cover the AOI: added largest valid coverage first, each kept when it adds
+#    at least 0.1 % of the AOI with data (the data decide, not the catalogue footprints);
+#  * the clear proportion of the AOI in the mosaic of these tiles (pixels with data that are not
+#    cloud), the same measure as the check after the download.
+# Acquisitions with less than `min_clear` clear are not downloaded at all. This replaces the
+# catalogue's cloud cover of whole scenes, which says little about a small AOI: scenes mostly
+# cloudy elsewhere can be clear over the AOI, and the other way round.
+# ==========================================================================
+
+# Classes of QA values: 0 = no data, 1 = cloud, 2 = clear (land, water or snow)
+qa_class_landsat <- function(v) {
+  v <- as.integer(v)
+  out <- rep(2L, length(v))
+  out[!is.na(v) & bitwAnd(v, 768L) == 768L] <- 1L        # QA_PIXEL bits 8-9: high-confidence cloud
+  out[is.na(v) | bitwAnd(v, 1L) == 1L] <- 0L              # bit 0: fill
+  out
+}
+qa_class_s2 <- function(v) {
+  v <- as.integer(v)
+  out <- rep(2L, length(v))
+  out[v %in% c(3L, 8L, 9L, 10L)] <- 1L                   # SCL cloud shadow, cloud medium/high, cirrus
+  out[is.na(v) | v == 0L] <- 0L                           # SCL no data
+  out
+}
+
+# One acquisition: read the QA band of each of its tiles on the AOI grid and decide. Self-contained
+# (runs on parallel workers). `urls`: vsicurl URLs of the QA band per tile; `ids`: item ids.
+screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retries = 3) {
+  template <- terra::rast(extent = terra::ext(exte), resolution = reso, crs = crs_wkt)
+  n <- terra::ncell(template)
+  read1 <- function(u) {
+    for (k in seq_len(max_retries)) {
+      v <- try({
+        r <- terra::rast(u)
+        cut_ext <- terra::ext(terra::project(terra::as.polygons(terra::ext(template), crs = terra::crs(template)),
+                                             terra::crs(r))) + 2 * terra::res(r)[1]
+        rc <- terra::crop(r, cut_ext, snap = "out")
+        terra::values(terra::project(rc, template, method = "near"), mat = FALSE)
+      }, silent = TRUE)
+      if (!inherits(v, "try-error")) return(cls(v))
+      # a tile that does not reach the AOI at all cannot be cropped: no data, not a failure
+      if (grepl("do not overlap|no overlap|extents do not", as.character(v), ignore.case = TRUE)) return(rep(0L, n))
+      if (k < max_retries) Sys.sleep(5 * 2^(k - 1) * stats::runif(1, 0.75, 1.25))
+    }
+    NULL
+  }
+  C <- lapply(urls, read1)
+  if (any(vapply(C, is.null, logical(1)))) {
+    return(list(ok = FALSE, ids = ids, need = ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_))
+  }
+  nvalid <- vapply(C, function(x) sum(x > 0L), numeric(1))
+  ord <- order(-nvalid)
+  covered <- rep(FALSE, n); clear <- rep(FALSE, n); need <- character(0)
+  for (j in ord) {
+    add <- C[[j]] > 0L & !covered
+    if (sum(add) >= max(1, 0.001 * n)) {
+      need <- c(need, ids[j])
+      covered <- covered | C[[j]] > 0L
+      clear <- clear | C[[j]] == 2L
+    }
+  }
+  list(ok = TRUE, ids = ids, need = need, fill = mean(!covered), cloud = mean(covered & !clear), clear = mean(clear))
+}
+
+# All acquisitions, in parallel (the current future plan) and in batches. features: STAC items;
+# acq: acquisition key per item; qa_url: function(item) -> vsicurl URL of its QA band. Returns a data
+# frame per acquisition (acq, ok, fill, cloud, clear) with attribute "need": ids of the tiles needed.
+screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt, label = "scene") {
+  ids <- vapply(features, function(x) as.character(x$id), character(1))
+  urls <- vapply(features, function(x) tryCatch(qa_url(x), error = function(e) NA_character_), character(1))
+  groups <- split(seq_along(features), acq)
+  jobs <- lapply(groups, function(ix) list(urls = urls[ix], ids = ids[ix]))
+  n_workers <- future::nbrOfWorkers()
+  bsize <- max(20L, 8L * n_workers)
+  batches <- split(seq_along(jobs), ceiling(seq_along(jobs) / bsize))
+  message("Checking the AOI for clear sky in ", length(jobs), " acquisition(s) (", length(features), " ", label,
+          "(s)) from their QA band only")
+  t0 <- Sys.time(); res <- vector("list", length(jobs))
+  for (bi in seq_along(batches)) {
+    ix <- batches[[bi]]
+    rb <- tryCatch(future.apply::future_lapply(jobs[ix], function(j)
+      screen_one_acquisition(j$urls, j$ids, cls, exte, reso, crs_wkt), future.seed = TRUE,
+      future.packages = "terra", future.scheduling = 1), error = function(e) NULL)
+    if (is.null(rb)) rb <- lapply(jobs[ix], function(j)    # a worker stopped: these are not screened
+      list(ok = FALSE, ids = j$ids, need = j$ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_))
+    res[ix] <- rb
+    if (bi %% 5 == 0 || bi == length(batches))
+      message(sprintf("  %d of %d acquisitions checked (%.1f min)", max(ix), length(jobs),
+                      as.numeric(difftime(Sys.time(), t0, units = "mins"))))
+  }
+  out <- data.frame(acq = names(groups), ok = vapply(res, `[[`, logical(1), "ok"),
+                    fill = vapply(res, `[[`, numeric(1), "fill"), cloud = vapply(res, `[[`, numeric(1), "cloud"),
+                    clear = vapply(res, `[[`, numeric(1), "clear"), stringsAsFactors = FALSE)
+  attr(out, "need") <- unlist(lapply(res, `[[`, "need"))
+  out
+}

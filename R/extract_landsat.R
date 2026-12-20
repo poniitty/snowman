@@ -15,8 +15,9 @@
 #' downloads only scenes that are not yet known. Known scenes are images on disk,
 #' scenes listed in `imagery/lss_final.csv` (also if their images have since been
 #' deleted, e.g. after classification) and scenes rejected earlier as too cloudy
-#' (`imagery/lss_rejected.csv`). Only the newly downloaded images are checked and
-#' added to `lss_final.csv`.
+#' (`imagery/lss_rejected.csv`, which also lists the acquisitions skipped by the clear-sky screening,
+#' see `min_clear`; delete it, or use `force`, to check them again, e.g. with another `min_clear`).
+#' Only the newly downloaded images are checked and added to `lss_final.csv`.
 #' Images of earlier runs that cover only part of the AOI (a tile or WRS row of their acquisition was
 #' not downloaded) are completed on a re-run: the missing parts are downloaded and mosaicked with
 #' them, and their old classifications are deleted so that they are classified again.
@@ -28,10 +29,18 @@
 #' @param end_date A character string representing the end date for the imagery.
 #' @param months A numeric vector representing the months to include (default is all months, so 1:12).
 #' @param sats A character string representing the satellite to use (default is Landsat-8 only, so "LC08").
-#' @param minclouds Maximum catalogue cloud cover (%) of a scene (default 50). It is judged per
-#' acquisition (one satellite pass): when one of the WRS rows of an acquisition passes, all its WRS rows
-#' needed to cover the AOI are downloaded, so that an AOI on a tile border is not left half empty. The
-#' cloudiness of the AOI itself is then checked from the downloaded image (less than 10% clear: rejected).
+#' @param min_clear Minimum clear proportion of the AOI (default 0.05). Before anything else is
+#' downloaded, the QA band (QA_PIXEL) of every WRS row of every acquisition (one satellite pass) is read
+#' for the AOI only. Clear = data that is not high-confidence cloud (land, water or snow). An acquisition
+#' with less than `min_clear` of the AOI clear in the mosaic of its rows is skipped and recorded in
+#' `lss_rejected.csv`, so it is not checked again on a re-run. From the same QA data, the WRS rows
+#' needed to cover the AOI are chosen (each needed row adds at least 0.1 % of the AOI with data), and
+#' all of them are downloaded. The downloaded images are checked once more with the same measure.
+#' NULL: no screening (all acquisitions are downloaded and checked after the download, at 0.1).
+#' @param minclouds Optional maximum catalogue cloud cover (%) of the whole scene (default NULL: not
+#' used). The catalogue value describes the whole 185 km scene, not the AOI, so the QA screening
+#' (`min_clear`) is the better filter; `minclouds` only makes the screening faster by skipping scenes
+#' beforehand. It is judged per acquisition: when one of its WRS rows passes, all of them are kept.
 #' @param base_landsat_dir A character string representing the base directory for Landsat imagery.
 #' @param workers Number of parallel workers for the downloads. Downloads are network-bound, so more
 #' workers than cores helps (e.g. twice the cores).
@@ -60,7 +69,8 @@ extract_landsat <- function(aoi,
                             end_date = "2024-12-01",
                             months = 1:12,
                             sats = "LC08",
-                            minclouds = 50,
+                            minclouds = NULL,
+                            min_clear = 0.05,
                             base_landsat_dir,
                             workers = 1,
                             data_source = "rstac",
@@ -191,10 +201,15 @@ extract_landsat <- function(aoi,
                                aoi = aoi, site_name = site_name, epsg = epsg, excl_groups = closed_acq,
                                excl_scenes = open_scenes,
                                sats = sats, area_landsat_dir = area_landsat_dir, minclouds = minclouds,
-                               max_retries = max_retries, retry_rounds = retry_rounds, retry_wait = retry_wait,
+                               min_clear = min_clear, max_retries = max_retries, retry_rounds = retry_rounds, retry_wait = retry_wait,
                                http_retries = http_retries, http_retry_delay = http_retry_delay)
   }
   gc()
+  # acquisitions skipped by the clear-sky screen: recorded as rejected, so they are not checked again
+  if (!is.null(dl$rejected) && nrow(dl$rejected) > 0) {
+    rej_file <- file.path(area_landsat_dir, "lss_rejected.csv")
+    write_csv(dl$rejected, rej_file, append = file.exists(rej_file))
+  }
   write_download_log(dl$log, area_landsat_dir)
   report_downloads(dl$log, length(known), area_landsat_dir)
   failed <- if (is.null(dl$log)) NULL else dl$log %>% filter(status %in% c("ERROR", "BROKEN"))
@@ -301,7 +316,7 @@ extract_landsat <- function(aoi,
   lss <- full_join(lss %>% select(-ends_with("proportion")), lccs, by = "file")
 
   # Mostly cloudy or empty images are deleted and recorded, so they are not downloaded again
-  rejected <- lss %>% filter(!is.na(clear_proportion), clear_proportion < 0.1)
+  rejected <- lss %>% filter(!is.na(clear_proportion), clear_proportion < (if (is.null(min_clear)) 0.1 else min_clear))
   if (nrow(rejected) > 0) {
     unlink(file.path(area_landsat_dir, rejected$file))
     rej_file <- file.path(area_landsat_dir, "lss_rejected.csv")
@@ -353,7 +368,7 @@ make_vsicurl_url <- function(base_url) {
 extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes = character(0),
                                  sats = c("LT04", "LT05", "LE07", "LC08", "LC09"),
                                  start_date, end_date, months = 1:12,
-                                 minclouds, area_landsat_dir, workers,
+                                 minclouds = NULL, min_clear = 0.05, area_landsat_dir, workers,
                                  max_retries = 5, retry_rounds = 2, retry_wait = 60,
                                  http_retries = 10, http_retry_delay = 5) {
 
@@ -380,14 +395,16 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
           gsub("-", "", substr(x$properties$datetime, 1, 10)), sep = "_")
   }
 
-  # Cloud cover is judged per acquisition (satellite, path, date): all WRS rows of an overpass are
-  # kept when one of them passes `minclouds`, so that an AOI on the border of two rows is not left
-  # half empty (the cloudiness of the AOI itself is checked after the download).
+  # Optional catalogue cloud filter (`minclouds`), judged per acquisition (satellite, path, date): all
+  # WRS rows of an overpass are kept when one of them passes. By default (NULL) there is none: the
+  # AOI itself is checked from the QA band before the download (see screen_acquisitions()).
   it_obj <- it_obj %>% items_filter(filter_fn = function(x) { x$properties$platform %in% sats2 })
-  cc_ok <- if (length(it_obj$features)) {
+  cc_ok <- if (!length(it_obj$features)) character(0) else if (is.null(minclouds)) {
+    vapply(it_obj$features, function(x) as.character(x$id), character(1))
+  } else {
     vapply(it_obj$features, function(x) as.character(x$id), character(1))[
       cloud_pass_acq(it_obj$features, feat_group, minclouds)]
-  } else character(0)
+  }
   it_obj <- it_obj %>%
     items_filter(filter_fn = function(x) { as.character(x$id) %in% cc_ok }) %>%
     items_filter(filter_fn = function(x) { x$properties$platform %in% sats2 }) %>%
@@ -401,6 +418,44 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     return(list(meta = NULL, log = NULL))
   }
 
+  # --- CLEAR-SKY SCREEN OF THE AOI FROM THE QA BAND ONLY ---
+  # Every WRS row of every acquisition: its QA_PIXEL band is read for the AOI only. The rows needed to
+  # cover the AOI are chosen from their data, and acquisitions with less than `min_clear` of the AOI
+  # clear are not downloaded (they are recorded as rejected, so they are not checked again).
+  # Acquisitions with a partial image on disk are completed whatever the sky (they passed before).
+  screen <- NULL; screened_need <- NULL; screened_acq <- character(0); rejected_screen <- NULL
+  if (!is.null(min_clear)) {
+    grid <- landsat_grid(it_obj, aoi, epsg)
+    acq_items <- vapply(it_obj$features, feat_group, character(1))
+    qa_url <- function(x) make_vsicurl_url(x$assets$qa_pixel$href)
+    screen <- screen_acquisitions(it_obj$features, acq_items, qa_url, qa_class_landsat, grid$exte, grid$reso,
+                                  sf::st_crs(aoi)$wkt, label = "WRS row")
+    open_acq <- unique(vapply(strsplit(excl_scenes, "_"), function(z) paste(z[1], substr(z[2], 1, 3), z[3], sep = "_"),
+                              character(1)))
+    screen$keep <- !screen$ok | screen$acq %in% open_acq | screen$clear >= min_clear
+    screened_acq <- screen$acq[screen$ok]
+    screened_need <- attr(screen, "need")
+    rej <- screen[!screen$keep, ]
+    message(sum(!screen$ok), " acquisition(s) could not be checked (downloaded as before); ", nrow(rej),
+            " of ", sum(screen$ok), " checked have less than ", 100 * min_clear, " % of the AOI clear and are skipped")
+    if (nrow(rej)) {
+      rf <- it_obj$features[acq_items %in% rej$acq]
+      ra <- acq_items[acq_items %in% rej$acq]
+      rejected_screen <- dplyr::tibble(file = vapply(rf, landsat_item_file, character(1)),
+                                       date = as.character(as_date(ymd_hms(vapply(rf, function(x) x$properties$datetime, character(1))))),
+                                       satid = vapply(rf, function(x) short[[x$properties$platform]], character(1)),
+                                       fill_proportion = as.character(round(rej$fill[match(ra, rej$acq)], 4)),
+                                       cloud_proportion = as.character(round(rej$cloud[match(ra, rej$acq)], 4)),
+                                       clear_proportion = as.character(round(rej$clear[match(ra, rej$acq)], 4)))
+    }
+    keep_ids <- vapply(it_obj$features, function(x) as.character(x$id), character(1))[acq_items %in% screen$acq[screen$keep]]
+    it_obj <- it_obj %>% items_filter(filter_fn = function(x) as.character(x$id) %in% keep_ids)
+    if (length(it_obj$features) == 0) {
+      print("No new Landsat scenes with clear sky over the AOI to download!")
+      return(list(meta = NULL, log = NULL, rejected = rejected_screen))
+    }
+  }
+
   suppressMessages({
     suppressWarnings({
       itst <- items_as_sf(it_obj) %>% st_make_valid()
@@ -410,7 +465,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
 
   if (nrow(itst) == 0) {
     print("No new Landsat scenes to download!")
-    return(list(meta = NULL, log = NULL))
+    return(list(meta = NULL, log = NULL, rejected = rejected_screen))
   }
 
   itst$area <- as.numeric(st_area(itst)) / (1000 * 1000)
@@ -448,21 +503,29 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
   # are not reliable for this (above all for Landsat 5: at Kilpisjarvi, 50 of 113 acquisitions of path
   # 195 kept only row 11, which left a median 67 % of the AOI empty): after the download, the dropped rows of
   # every acquisition whose images leave part of the AOI empty are downloaded too and mosaicked.
+  # For acquisitions screened from their QA band the rows needed are known from the data, and the
+  # footprint rule above is not used for them.
   itst_all <- itst
   it_all <- it_obj
-  dropped_ids <- setdiff(itst$`landsat:scene_id`, tt %>% pull(`landsat:scene_id`))
+  item_ids <- vapply(it_obj$features, function(x) as.character(x$id), character(1))
+  item_scene <- vapply(it_obj$features, function(x) x$properties$`landsat:scene_id`, character(1))
+  item_acq <- vapply(it_obj$features, feat_group, character(1))
+  keep_scene <- union(item_scene[item_acq %in% screened_acq & item_ids %in% screened_need],
+                      intersect(tt %>% pull(`landsat:scene_id`), item_scene[!item_acq %in% screened_acq]))
+  # (rows of screened acquisitions left out add less than 0.1 % of the AOI by their data: not retried)
+  dropped_ids <- setdiff(item_scene[!item_acq %in% screened_acq], keep_scene)
 
   itst <- itst %>%
-    filter(`landsat:scene_id` %in% (tt %>% pull(`landsat:scene_id`)))
+    filter(`landsat:scene_id` %in% keep_scene)
 
   it_obj <- it_obj %>%
-    items_filter(filter_fn = function(x) { x$properties$`landsat:scene_id` %in% (itst %>% pull(`landsat:scene_id`)) })
+    items_filter(filter_fn = function(x) { x$properties$`landsat:scene_id` %in% keep_scene })
 
   # all remaining items can be dropped by the duplicate handling (e.g. a re-run in which the only
   # unknown items are partial duplicates of downloaded scenes)
   if (length(it_obj$features) == 0) {
     print("No new Landsat scenes to download!")
-    return(list(meta = NULL, log = NULL))
+    return(list(meta = NULL, log = NULL, rejected = rejected_screen))
   }
   message(length(it_obj$features), " Landsat scene(s) to download")
 
@@ -520,7 +583,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     mutate(DATE_ACQUIRED = ymd(DATE_ACQUIRED)) %>%
     rownames_to_column("id")
 
-  return(list(meta = idsALL, log = res))
+  return(list(meta = idsALL, log = res, rejected = rejected_screen))
 }
 
 #' Internal Function: Parallel Feature Processing with Grid Alignment
@@ -528,12 +591,23 @@ process_features_in_parallel <- function(it_obj, area_landsat_dir, aoi, workers,
                                          max_retries = 5, retry_rounds = 2, retry_wait = 60,
                                          http_retries = 10, http_retry_delay = 5) {
 
-  # 1. Grid template: the extent comes from the AOI itself, and only the
-  # pixel alignment (origin) is taken from a scene in the target UTM zone.
-  # (Earlier the extent was the AOI cropped to one scene, so if that scene
-  # covered only part of the AOI, e.g. a neighbouring WRS row, every image
-  # got the truncated extent.)
+  # 1. Grid template (see landsat_grid())
   Sys.setenv(GDAL_HTTP_MAX_RETRY = http_retries, GDAL_HTTP_RETRY_DELAY = http_retry_delay)
+  grid <- landsat_grid(it_obj, aoi, epsg)
+
+  # 2. Parallel downloads with retry rounds (workers: the plan set in extract_landsat)
+  download_rounds(it_obj$features, process_feature,
+                  list(area_landsat_dir = area_landsat_dir, aoi = aoi, exte = grid$exte, reso = grid$reso,
+                       max_retries = max_retries, http_retries = http_retries,
+                       http_retry_delay = http_retry_delay),
+                  retry_rounds = retry_rounds, retry_wait = retry_wait)
+}
+
+# Internal: the AOI's grid. The extent comes from the AOI itself, and only the pixel alignment (origin)
+# is taken from a scene in the target UTM zone. (Earlier the extent was the AOI cropped to one scene,
+# so if that scene covered only part of the AOI, e.g. a neighbouring WRS row, every image got the
+# truncated extent.) Returns list(exte = c(xmin, xmax, ymin, ymax), reso).
+landsat_grid <- function(it_obj, aoi, epsg) {
   reso_val <- 30
   grid_origin <- c(15, 15) # Landsat C2 UTM grid: pixel corners at 15 m offsets
   idx <- which(vapply(it_obj$features, item_epsg, numeric(1)) == epsg)
@@ -545,14 +619,15 @@ process_features_in_parallel <- function(it_obj, area_landsat_dir, aoi, workers,
       reso_val <- terra::res(r_scene)[1]
     }
   }
-  exte_vals <- aoi_grid_extent(aoi, epsg, reso_val, grid_origin)
+  list(exte = aoi_grid_extent(aoi, epsg, reso_val, grid_origin), reso = reso_val)
+}
 
-  # 2. Parallel downloads with retry rounds (workers: the plan set in extract_landsat)
-  download_rounds(it_obj$features, process_feature,
-                  list(area_landsat_dir = area_landsat_dir, aoi = aoi, exte = exte_vals, reso = reso_val,
-                       max_retries = max_retries, http_retries = http_retries,
-                       http_retry_delay = http_retry_delay),
-                  retry_rounds = retry_rounds, retry_wait = retry_wait)
+# Internal: image file name of a Landsat catalogue item, exactly as process_feature() writes it
+landsat_item_file <- function(ft) {
+  paste0(paste(str_split(ft$id, "_")[[1]][1:4], collapse = "_"), "_",
+         gsub("-", "", substr(ft$properties$created, 1, 10)), "_",
+         paste(str_split(ft$id, "_")[[1]][5:6], collapse = "_"), "_",
+         gsub(":", "", substr(ft$properties$datetime, 12, 19)), "GMT.tif")
 }
 
 item_epsg <- function(x) {

@@ -64,10 +64,12 @@ image_df <- extract_landsat(aoi = aoi_point,
                             end_date = ending_date,
                             months = 1:12,
                             sats = c("LT04", "LT05", "LE07", "LC08", "LC09"),
-                            minclouds = 50,          # skip scenes with more than 50% catalogue cloud cover
+                            min_clear = 0.05,        # skip acquisitions with < 5 % of the AOI clear (QA band checked first)
                             base_landsat_dir = base_landsat_path,
                             workers = n_workers)
 ```
+
+Before any full download, the QA band of every acquisition is read for the AOI only: acquisitions with less than `min_clear` of the AOI clear (land, water or snow, not cloud) are skipped, and the WRS rows needed to cover the AOI are chosen from the same data. There is no filter on the catalogue's cloud cover of the whole scene, which says little about a small AOI.
 
 The function can be re-run at any time, for example with a later `end_date`: it only downloads scenes that are not yet known. If you come back in a new R session, `search_image_df()` reads the table of downloaded scenes again:
 

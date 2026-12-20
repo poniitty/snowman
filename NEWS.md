@@ -1,5 +1,22 @@
 # snowman (development version)
 
+## Clear-sky screening of the AOI before the download
+
+* `extract_landsat()` and `extract_sentinel2()` read the QA band (QA_PIXEL; Sentinel-2 SCL at 20 m) of
+  every tile of every acquisition for the AOI alone before downloading anything else. Acquisitions
+  with less than `min_clear` (new default 0.05) of the AOI clear in the mosaic of their tiles are
+  skipped and recorded in `lss_rejected.csv` / `s2s_rejected.csv` (not checked again on a re-run).
+  The tiles (WRS rows, MGRS tiles) needed to cover the AOI are chosen from the same QA data instead of
+  the catalogue footprints, and all of them are downloaded.
+* The catalogue cloud filter of whole scenes is gone by default (`minclouds = NULL`; it was 50). Scenes
+  mostly cloudy elsewhere but clear over the AOI are now downloaded; scenes clear elsewhere but cloudy
+  over the AOI are no longer downloaded and deleted. `minclouds` can still be given to make the
+  screening faster.
+* Acquisitions that cannot be screened (the QA band cannot be read) are downloaded as before, and the
+  downloaded images are checked once more with the same measure (`min_clear`).
+* With `max_per_month` (Sentinel-2), acquisitions are ranked by the clear share of the AOI instead of
+  the catalogue cloud cover.
+
 ## Faster snow variables
 
 * `calc_snow_variables()` (method "fast") sums each pixel's observations per day of the year before
