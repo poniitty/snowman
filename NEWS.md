@@ -1,5 +1,15 @@
 # snowman (development version)
 
+## Fix: re-runs downloaded the same WRS rows again
+
+* Mosaicked WRS rows keep the first row's file name and the other rows' files are deleted, so a re-run
+  saw only the first row of an acquisition. Every acquisition whose image still leaves part of the AOI
+  empty (>= 0.5 %: Landsat 7 SLC-off stripes, an AOI reaching beyond the footprints) had its other rows
+  downloaded and mosaicked again on every run, and lost its classification each time. Rows downloaded
+  in earlier runs (from `imagery/download_log.csv`, so this also holds for existing sites) and rows that
+  the screening found to add less than 0.1 % of the AOI (now logged as NOT_NEEDED) are no longer tried
+  again. Rows whose download failed are still retried.
+
 ## Fix: slow screening pool (since 1f51750)
 
 * Each acquisition was its own parallel job, and future searched the code for the job's variables

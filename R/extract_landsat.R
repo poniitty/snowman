@@ -200,6 +200,11 @@ extract_landsat <- function(aoi,
   disk_files <- list.files(area_landsat_dir, pattern = "GMT.tif$")
   open_files <- disk_files[!group_from_file(disk_files, "landsat") %in% closed_acq]
   open_scenes <- landsat_scene_of_file(open_files)   # their own rows are not downloaded again
+  # rows downloaded in earlier runs (also those since mosaicked into another row's file, which keeps the
+  # first row's name) and rows the screening found not needed: not tried again. Without this, every
+  # re-run downloaded the other rows of acquisitions whose image leaves part of the AOI empty (Landsat 7
+  # SLC-off stripes, AOI beyond the footprints) and mosaicked them again (dropping their classification)
+  done_scenes <- done_landsat_scenes(area_landsat_dir)
   final_file <- file.path(area_landsat_dir, "lss_final.csv")
   prev_final <- if (file.exists(final_file)) {
     readr::read_csv(final_file, show_col_types = FALSE, col_types = readr::cols(.default = "c"))
@@ -209,7 +214,7 @@ extract_landsat <- function(aoi,
   if (data_source == "rstac") {
     dl <- extract_landsat_stac(workers = workers, start_date = start_date, end_date = end_date, months = months,
                                aoi = aoi, site_name = site_name, epsg = epsg, excl_groups = closed_acq,
-                               excl_scenes = open_scenes,
+                               excl_scenes = open_scenes, done_scenes = done_scenes,
                                sats = sats, area_landsat_dir = area_landsat_dir, minclouds = minclouds,
                                min_clear = min_clear, max_retries = max_retries, retry_rounds = retry_rounds, retry_wait = retry_wait,
                                http_retries = http_retries, http_retry_delay = http_retry_delay,
@@ -222,6 +227,9 @@ extract_landsat <- function(aoi,
     write_csv(dl$rejected, rej_file, append = file.exists(rej_file))
   }
   write_download_log(dl$log, area_landsat_dir)
+  if (length(dl$not_needed))
+    write_download_log(data.frame(file = dl$not_needed, status = "NOT_NEEDED", attempts = 0L, round = NA_integer_,
+                                  message = "adds < 0.1 % of the AOI (QA screening)"), area_landsat_dir)
   report_downloads(dl$log, length(known), area_landsat_dir)
   failed <- if (is.null(dl$log)) NULL else dl$log %>% filter(status %in% c("ERROR", "BROKEN"))
 
@@ -375,6 +383,7 @@ make_vsicurl_url <- function(base_url) {
 # Internal Function to Extract Landsat Imagery from STAC.
 # Returns list(meta = metadata of the downloaded scenes, log = outcome per scene).
 extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes = character(0),
+                                 done_scenes = character(0),
                                  sats = c("LT04", "LT05", "LE07", "LC08", "LC09"),
                                  start_date, end_date, months = 1:12,
                                  minclouds = NULL, min_clear = 0.05, area_landsat_dir, workers,
@@ -424,7 +433,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     assets_select(asset_names = c("coastal", "blue", "green", "red", "nir08", "swir16", "swir22", "lwir", "lwir11", "qa_pixel", "qa_radsat")) %>%
     items_filter(filter_fn = function(x) { month(ymd_hms(x$properties$datetime)) %in% months }) %>%
     items_filter(filter_fn = function(x) { !feat_group(x) %in% excl_groups }) %>%
-    items_filter(filter_fn = function(x) { !feat_scene(x) %in% excl_scenes })
+    items_filter(filter_fn = function(x) { !feat_scene(x) %in% c(excl_scenes, done_scenes) })
 
   if (length(it_obj$features) == 0) {
     print("No new Landsat scenes to download!")
@@ -437,6 +446,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
   # clear are not downloaded (they are recorded as rejected, so they are not checked again).
   # Acquisitions with a partial image on disk are completed whatever the sky (they passed before).
   screen <- NULL; screened_need <- NULL; screened_acq <- character(0); rejected_screen <- NULL
+  not_needed <- character(0)
   if (!is.null(min_clear)) {
     grid <- landsat_grid(it_obj, aoi, epsg)
     acq_items <- vapply(it_obj$features, feat_group, character(1))
@@ -476,11 +486,15 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
                                        cloud_proportion = as.character(round(rej$cloud[match(ra, rej$acq)], 4)),
                                        clear_proportion = as.character(round(rej$clear[match(ra, rej$acq)], 4)))
     }
+    # rows of checked acquisitions that add (almost) nothing to the AOI: recorded, not tried again
+    all_ids <- vapply(it_obj$features, function(x) as.character(x$id), character(1))
+    nn <- acq_items %in% screened_acq & acq_items %in% screen$acq[screen$keep] & !all_ids %in% screened_need
+    if (any(nn)) not_needed <- vapply(it_obj$features[nn], landsat_item_file, character(1))
     keep_ids <- vapply(it_obj$features, function(x) as.character(x$id), character(1))[acq_items %in% screen$acq[screen$keep]]
     it_obj <- it_obj %>% items_filter(filter_fn = function(x) as.character(x$id) %in% keep_ids)
     if (length(it_obj$features) == 0) {
       print("No new Landsat scenes with clear sky over the AOI to download!")
-      return(list(meta = NULL, log = NULL, rejected = rejected_screen))
+      return(list(meta = NULL, log = NULL, rejected = rejected_screen, not_needed = not_needed))
     }
   }
 
@@ -493,7 +507,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
 
   if (nrow(itst) == 0) {
     print("No new Landsat scenes to download!")
-    return(list(meta = NULL, log = NULL, rejected = rejected_screen))
+    return(list(meta = NULL, log = NULL, rejected = rejected_screen, not_needed = not_needed))
   }
 
   itst$area <- as.numeric(st_area(itst)) / (1000 * 1000)
@@ -553,7 +567,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
   # unknown items are partial duplicates of downloaded scenes)
   if (length(it_obj$features) == 0) {
     print("No new Landsat scenes to download!")
-    return(list(meta = NULL, log = NULL, rejected = rejected_screen))
+    return(list(meta = NULL, log = NULL, rejected = rejected_screen, not_needed = not_needed))
   }
   message(length(it_obj$features), " Landsat scene(s) to download")
 
@@ -611,7 +625,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     mutate(DATE_ACQUIRED = ymd(DATE_ACQUIRED)) %>%
     rownames_to_column("id")
 
-  return(list(meta = idsALL, log = res, rejected = rejected_screen))
+  return(list(meta = idsALL, log = res, rejected = rejected_screen, not_needed = not_needed))
 }
 
 #' Internal Function: Parallel Feature Processing with Grid Alignment
@@ -840,4 +854,15 @@ landsat_scene_of_file <- function(files) {
     if (length(z) < 4) return(NA_character_)
     paste(z[1], z[3], z[4], sep = "_")
   }, character(1))
+}
+
+# Internal: scenes (sat_pathrow_date) downloaded in earlier runs or found not needed by the screening,
+# from imagery/download_log.csv
+done_landsat_scenes <- function(image_dir) {
+  f <- file.path(image_dir, "download_log.csv")
+  if (!file.exists(f)) return(character(0))
+  lg <- tryCatch(readr::read_csv(f, show_col_types = FALSE, col_types = readr::cols(.default = "c")),
+                 error = function(e) NULL)
+  if (is.null(lg) || !all(c("file", "status") %in% names(lg))) return(character(0))
+  unique(stats::na.omit(landsat_scene_of_file(lg$file[lg$status %in% c("SUCCESS", "EXISTS", "NOT_NEEDED")])))
 }
