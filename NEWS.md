@@ -24,6 +24,12 @@
   GDAL_INGESTED_BYTES_AT_OPEN, GDAL_HTTP_MERGE_CONSECUTIVE_RANGES, GDAL_HTTP_MULTIPLEX). Values set by
   the user are kept.
 * `extract_landsat()` reports the time of the catalogue search, the checks, mosaicking and coverages.
+* Faster checks after the download: the readability check and the cloud/fill/clear proportions are one
+  pass over the new images (only band 4 and the QA band are read), with vectorised bit tests and no
+  garbage collection per image: 0.03 s instead of 0.33 s per image (same values). Only mosaicked
+  images are measured again.
+* Mosaicking (Landsat WRS rows, Sentinel-2 tiles) runs in parallel, one acquisition per job, written
+  straight to disk.
 
 ## Fixes
 

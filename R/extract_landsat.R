@@ -261,8 +261,9 @@ extract_landsat <- function(aoi,
   restore_plan <- use_workers(pw)
   on.exit(restore_plan(), add = TRUE, after = FALSE)
 
-  # --- 6. CHECK RASTERS (FUTURE APPLY) ---
-  # Unreadable images are deleted; they are not recorded as rejected, so they are
+  # --- 6. CHECK AND COVERAGES IN ONE PASS (FUTURE APPLY) ---
+  # Each new image is opened once: its QA band and band 4 are read for the fill, cloud and clear
+  # proportions. An image that cannot be read is deleted; it is not recorded as rejected, so it is
   # downloaded again on the next run.
   t_step <- Sys.time()
   step_done <- function(what) {
@@ -270,47 +271,6 @@ extract_landsat <- function(aoi,
     t_step <<- Sys.time()
   }
   message("Checking ", nrow(lss), " new image(s) with ", pw, " worker(s)")
-  img_remove <- future.apply::future_lapply(
-    lss$file,
-    check_raster,
-    image_dir = area_landsat_dir,
-    future.seed = TRUE,
-    future.packages = c("terra"),
-    future.scheduling = 5
-  ) %>% unlist()
-  gc()
-  step_done("readability check")
-  if (length(img_remove) > 0) {
-    message(length(img_remove), " unreadable image(s) deleted; they are downloaded again on the next run")
-    unlink(file.path(area_landsat_dir, img_remove))
-    lss <- lss %>% filter(!file %in% img_remove)
-  }
-
-  # --- 7. MOSAICKING (sequential: I/O-bound) ---
-  # The WRS rows of one acquisition are mosaicked straight from their files to a temporary file, which
-  # then replaces the first row's image. Nothing is held in memory: the earlier version made in-memory
-  # copies of every image (r[r == 0] <- NA, which the NA flag 0 of the images makes unnecessary), and R
-  # does not see the memory of terra objects, so over hundreds of acquisitions the session grew by tens
-  # of MB per mosaic until it ran out of memory.
-  lss_d <- lss %>% group_by(date, satid, path) %>% count %>% filter(n > 1) %>% ungroup()
-  if (nrow(lss_d) > 0) {
-    message("Mosaicking the WRS rows of ", nrow(lss_d), " acquisition(s)")
-    for (ii in seq_len(nrow(lss_d))) {
-      lss_dd <- right_join(lss, lss_d %>% slice(ii), by = join_by(satid, path, date))
-      out_file <- file.path(area_landsat_dir, lss_dd$file[[1]])
-      tmp_file <- paste0(out_file, ".part")
-      terra::mosaic(terra::sprc(lapply(file.path(area_landsat_dir, lss_dd$file), terra::rast)), fun = "mean",
-                    filename = tmp_file, overwrite = TRUE,
-                    wopt = list(filetype = "GTiff", datatype = "INT2U", NAflag = 0))
-      if (!file.rename(tmp_file, out_file)) stop("could not replace ", out_file)
-      unlink(file.path(area_landsat_dir, lss_dd$file[2:nrow(lss_dd)]))
-      lss <- lss %>% filter(!file %in% lss_dd$file[2:nrow(lss_dd)])
-      if (ii %% 50 == 0) gc(verbose = FALSE)
-    }
-    step_done("mosaicking")
-  }
-
-  # --- 8. CALC COVERAGES (FUTURE APPLY) ---
   lccs <- future.apply::future_lapply(
     lss$file,
     calc_coverages,
@@ -319,8 +279,37 @@ extract_landsat <- function(aoi,
     future.packages = c("terra", "dplyr"),
     future.scheduling = 5
   ) %>% bind_rows()
-  gc()
-  step_done("coverages")
+  img_remove <- lccs$file[is.na(lccs$fill_proportion)]
+  step_done("check and coverages")
+  if (length(img_remove) > 0) {
+    message(length(img_remove), " unreadable image(s) deleted; they are downloaded again on the next run")
+    unlink(file.path(area_landsat_dir, img_remove))
+    lss <- lss %>% filter(!file %in% img_remove)
+    lccs <- lccs %>% filter(!file %in% img_remove)
+  }
+
+  # --- 7. MOSAICKING (PARALLEL: one acquisition per job) ---
+  # The WRS rows of one acquisition are mosaicked straight from their files to a temporary file, which
+  # then replaces the first row's image (nothing is held in memory). Acquisitions are independent, so
+  # they are mosaicked in parallel; their coverages are then computed again.
+  lss_d <- lss %>% group_by(date, satid, path) %>% count %>% filter(n > 1) %>% ungroup()
+  if (nrow(lss_d) > 0) {
+    message("Mosaicking the WRS rows of ", nrow(lss_d), " acquisition(s)")
+    groups <- lapply(seq_len(nrow(lss_d)), function(ii)
+      (right_join(lss, lss_d %>% slice(ii), by = join_by(satid, path, date)))$file)
+    mos <- future.apply::future_lapply(groups, mosaic_rows, image_dir = area_landsat_dir, future.seed = TRUE,
+                                       future.packages = "terra", future.scheduling = 5)
+    bad <- vapply(mos, function(x) !isTRUE(x), logical(1))
+    if (any(bad)) stop("mosaicking failed for ", paste(vapply(groups[bad], `[`, "", 1), collapse = ", "), ": ",
+                       as.character(mos[[which(bad)[1]]]), call. = FALSE)
+    gone <- unlist(lapply(groups, `[`, -1))
+    lss <- lss %>% filter(!file %in% gone)
+    redo <- vapply(groups, `[`, "", 1)
+    lc2 <- future.apply::future_lapply(redo, calc_coverages, image_dir = area_landsat_dir, future.seed = TRUE,
+                                       future.packages = c("terra", "dplyr"), future.scheduling = 5) %>% bind_rows()
+    lccs <- bind_rows(lccs %>% filter(!file %in% c(gone, redo)), lc2)
+    step_done("mosaicking")
+  }
 
   lss <- full_join(lss %>% select(-ends_with("proportion")), lccs, by = "file")
 
@@ -795,61 +784,38 @@ check_raster <- function(image, image_dir){
   }
 }
 
-# Internal Function to calculate cloud cover within the rasters
-calc_coverages <- function(image, image_dir){
-  
-  fpath <- file.path(image_dir, image)
-  
-  res_tibble <- tryCatch({
-    rs <- terra::rast(fpath)
-    
-    # Identify QA band
-    qa_band_name <- names(rs)[grepl("_pixel", names(rs), ignore.case = TRUE)]
-    if(length(qa_band_name) == 0) stop("QA band not found")
-    
-    # 1. Fill Proportion
-    # Images are written with NAflag = 0, so fill pixels are read back as NA
-    # (not 0). Count the NAs in band 4 (a surface reflectance band).
-    n_pixels <- terra::ncell(rs)
-    fill_count <- sum(is.na(terra::values(rs[[4]], mat = FALSE)))
-    fill_prop_val <- fill_count / n_pixels
-    
-    # 2. Cloud Proportion (Optimized Bitwise)
-    qa_vals <- terra::values(rs[[qa_band_name]], mat = FALSE)
-    
-    # Extract unique values to minimize bitwise computation
-    u_qa <- unique(qa_vals)
-    u_qa <- u_qa[!is.na(u_qa)]
-    
-    # Landsat 8-9 QA_PIXEL bit logic (High Confidence Cloud: Bits 8 & 9 set)
-    # In R intToBits, bit 8 is index 9, bit 9 is index 10.
-    cloud_values <- u_qa[sapply(u_qa, function(x) {
-      bits <- intToBits(x)
-      # Check high confidence cloud (bits 8 and 9 both 1)
-      return(as.integer(bits[9]) == 1 && as.integer(bits[10]) == 1)
-    })]
-    
-    # Count pixels that match cloud-flagged values
-    cloud_count <- sum(qa_vals %in% cloud_values, na.rm = TRUE)
-    cloud_prop_val <- cloud_count / n_pixels
-    
-    # Clean up large objects before returning
-    rm(qa_vals, rs); gc()
-    
-    dplyr::tibble(
-      file = image,
-      fill_proportion = fill_prop_val,
-      cloud_proportion = cloud_prop_val,
-      clear_proportion = 1 - (fill_prop_val + cloud_prop_val)
-    )
-    
-  }, error = function(e) {
-    # Return NA so the parallel loop doesn't fail
-    return(dplyr::tibble(file = image, 
-                         fill_proportion = NA, cloud_proportion = NA, clear_proportion = NA))
-  })
-  
-  return(res_tibble)
+# Internal: fill, cloud and clear proportions of an image (QA_PIXEL bits 8-9: high-confidence cloud;
+# fill: no data in band 4, the images being written with NAflag = 0). NA proportions: the image cannot
+# be read (also the readability check of the new images).
+calc_coverages <- function(image, image_dir) {
+  tryCatch({
+    rs <- terra::rast(file.path(image_dir, image))
+    qa_name <- names(rs)[grepl("_pixel", names(rs), ignore.case = TRUE)]
+    if (length(qa_name) == 0) stop("QA band not found")
+    v <- terra::values(rs[[c(4, match(qa_name[1], names(rs)))]], mat = TRUE)
+    n <- nrow(v)
+    fill <- sum(is.na(v[, 1])) / n
+    q <- as.integer(v[, 2])
+    cloud <- sum(!is.na(q) & bitwAnd(q, 768L) == 768L) / n
+    dplyr::tibble(file = image, fill_proportion = fill, cloud_proportion = cloud, clear_proportion = 1 - (fill + cloud))
+  }, error = function(e) dplyr::tibble(file = image, fill_proportion = NA_real_, cloud_proportion = NA_real_,
+                                       clear_proportion = NA_real_))
+}
+
+# Internal: mosaic the WRS rows (files) of one acquisition into the first file; the others are deleted.
+# TRUE, or the error message.
+mosaic_rows <- function(files, image_dir) {
+  out <- tryCatch({
+    out_file <- file.path(image_dir, files[1])
+    tmp_file <- paste0(out_file, ".part")
+    terra::mosaic(terra::sprc(lapply(file.path(image_dir, files), terra::rast)), fun = "mean",
+                  filename = tmp_file, overwrite = TRUE,
+                  wopt = list(filetype = "GTiff", datatype = "INT2U", NAflag = 0))
+    if (!file.rename(tmp_file, out_file)) stop("could not replace ", out_file)
+    unlink(file.path(image_dir, files[-1]))
+    TRUE
+  }, error = function(e) conditionMessage(e))
+  out
 }
 
 # Internal: scene of Landsat image files (one WRS row of an acquisition): <sat>_<pathrow>_<date>

@@ -374,34 +374,20 @@ extract_sentinel2 <- function(aoi,
   s2s$.acq <- s2_acquisition_key(s2s$file, meta)
   dup_acq <- unique(s2s$.acq[duplicated(s2s$.acq)])
   if (length(dup_acq) > 0) {
-    merged_log <- list()
-    for (k in dup_acq) {
-      fs <- s2s$file[s2s$.acq == k]
-      nvalid <- vapply(fs, function(x) {
-        r <- s2_named(rast(file.path(area_sentinel2_dir, x)), x)[["B04"]]
-        as.numeric(terra::global(!is.na(r) & r > 0, "sum", na.rm = TRUE)[1, 1])
-      }, numeric(1))
-      fs <- fs[order(-nvalid)]
-      # only the bands all of them have (images of earlier runs may have more bands than new ones)
-      cb <- Reduce(intersect, s2_file_bands(fs, area_sentinel2_dir))
-      cb <- s2_band_key[s2_band_key %in% cb]
-      rs <- lapply(fs, function(x) {
-        r <- s2_named(rast(file.path(area_sentinel2_dir, x)), x)[[cb]]
-        terra::mask(r, r[["B04"]], maskvalues = c(NA, 0))   # a pixel without data is empty in all bands
-      })
-      rs <- terra::mosaic(terra::sprc(rs), fun = "first")
-      tmp <- file.path(area_sentinel2_dir, paste0(fs[1], ".part"))
-      writeRaster(rs, tmp, filetype = "GTiff", overwrite = TRUE, datatype = "INT2U", NAflag = 0)
-      file.rename(tmp, file.path(area_sentinel2_dir, fs[1]))
-      unlink(file.path(area_sentinel2_dir, fs[-1]))
-      merged_log[[k]] <- tibble(file = fs[-1], merged_into = fs[1])
-      s2s <- s2s %>% filter(!file %in% fs[-1])
-      rm(rs); gc(verbose = FALSE)     # R does not see terra's memory: free the in-memory mosaic now
-    }
-    merged_log <- bind_rows(merged_log)
+    t_mos <- Sys.time()
+    groups <- lapply(dup_acq, function(k) s2s$file[s2s$.acq == k])
+    # acquisitions are independent: mosaicked in parallel
+    mos <- future.apply::future_lapply(groups, mosaic_tiles_s2, image_dir = area_sentinel2_dir, future.seed = TRUE,
+                                       future.packages = "terra", future.scheduling = 5)
+    bad <- vapply(mos, function(x) !is.data.frame(x), logical(1))
+    if (any(bad)) stop("mosaicking failed for ", paste(vapply(groups[bad], `[`, "", 1), collapse = ", "), ": ",
+                       as.character(mos[[which(bad)[1]]]), call. = FALSE)
+    merged_log <- bind_rows(mos)
+    s2s <- s2s %>% filter(!file %in% merged_log$file)
     mfile <- file.path(area_sentinel2_dir, "s2s_merged.csv")
     write_csv(merged_log, mfile, append = file.exists(mfile))
-    message(nrow(merged_log), " tile image(s) mosaicked into ", length(dup_acq), " acquisition(s)")
+    message(nrow(merged_log), " tile image(s) mosaicked into ", length(dup_acq), " acquisition(s) (",
+            round(as.numeric(difftime(Sys.time(), t_mos, units = "mins")), 1), " min)")
   }
   s2s$.acq <- NULL
 
@@ -498,6 +484,31 @@ parse_s2_files <- function(s2s, site_name) {
   s2s$date  <- ymd(sapply(s2s_parts, `[`, 4))                             # acquisition date
   s2s$time  <- gsub(".tif", "", sapply(s2s_parts, `[`, 6))                # UTC time string
   s2s %>% arrange(date)
+}
+
+# Internal: mosaic the images of one acquisition (tiles, copies of a tile) into the first of them: the
+# image with the most valid pixels first, the others fill its gaps; values are never averaged; only the
+# bands all of them have. The others are deleted. Returns the merge log (file, merged_into), or the error.
+mosaic_tiles_s2 <- function(fs, image_dir) {
+  tryCatch({
+    nvalid <- vapply(fs, function(x) {
+      r <- s2_named(terra::rast(file.path(image_dir, x)), x)[["B04"]]
+      as.numeric(terra::global(!is.na(r) & r > 0, "sum", na.rm = TRUE)[1, 1])
+    }, numeric(1))
+    fs <- fs[order(-nvalid)]
+    cb <- Reduce(intersect, s2_file_bands(fs, image_dir))
+    cb <- s2_band_key[s2_band_key %in% cb]
+    rs <- lapply(fs, function(x) {
+      r <- s2_named(terra::rast(file.path(image_dir, x)), x)[[cb]]
+      terra::mask(r, r[["B04"]], maskvalues = c(NA, 0))   # a pixel without data is empty in all bands
+    })
+    tmp <- file.path(image_dir, paste0(fs[1], ".part"))
+    terra::mosaic(terra::sprc(rs), fun = "first", filename = tmp, overwrite = TRUE,
+                  wopt = list(filetype = "GTiff", datatype = "INT2U", NAflag = 0))
+    if (!file.rename(tmp, file.path(image_dir, fs[1]))) stop("could not replace ", fs[1])
+    unlink(file.path(image_dir, fs[-1]))
+    data.frame(file = fs[-1], merged_into = fs[1])
+  }, error = function(e) conditionMessage(e))
 }
 
 # Internal Function to Create a Signed Sentinel-2 vsicurl URL
@@ -1046,7 +1057,7 @@ calc_coverages_s2 <- function(image, image_dir) {
     cloud_pixels   <- sum(scl_vals %in% c(3L, 8L, 9L, 10L), na.rm = TRUE)
     cloud_prop_val <- cloud_pixels / n_pixels
 
-    rm(scl_vals, rs); gc()
+    rm(scl_vals, rs)
 
     dplyr::tibble(
       file             = image,
