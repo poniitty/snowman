@@ -1,5 +1,21 @@
 # snowman (development version)
 
+## Faster clear-sky screening
+
+* Landsat QA bands are read at `screen_res` (new argument, default 120 m) through GDAL warp, which
+  takes the internal overview of the cloud-optimised GeoTIFF: one or two blocks per file (often one
+  HTTP request) instead of all full-resolution blocks of the AOI. The values are checked for what only
+  averaged overviews give (odd values other than the fill value 1, or more than 150 distinct values);
+  such acquisitions are read again at full resolution, and their number is reported. `screen_res =
+  NULL` reads at full resolution. Sentinel-2 SCL stays at 20 m (averaged class codes cannot be told
+  from real ones).
+* The screening keeps a pool of workers busy without batches: a new acquisition starts as soon as one
+  is done, so a slow read or a retry holds up only its own worker. It uses `screen_workers` workers (new
+  argument of `extract_landsat()` and `extract_sentinel2()`; default three times `workers`, at most 48),
+  since the reads wait on the network, not the CPU. A worker that stops leaves its acquisition to be
+  downloaded and checked as before, and the pool is restarted (up to three times).
+* Tested on synthetic QA COGs: clear share at 120 m within 0.0005 of the full-resolution value.
+
 ## Faster geolocation check
 
 * `locate_landsat()` checks scenes in groups of up to `group_size` (8) scenes within the same

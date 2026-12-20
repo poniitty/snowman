@@ -37,3 +37,11 @@ snowman_temp_dir <- function(temp_dir, default) {
   if (!dir.exists(d)) dir.create(d, recursive = TRUE)
   d
 }
+
+# Internal: workers for the clear-sky screening, which waits on the network: `screen_workers`, else
+# three times the download workers (at most 48); 1 stays 1.
+screen_pool_size <- function(screen_workers, workers) {
+  if (!is.null(screen_workers)) return(max(1L, as.integer(screen_workers)))
+  w <- max(1L, as.integer(workers))
+  if (w <= 1L) 1L else min(48L, 3L * w)
+}

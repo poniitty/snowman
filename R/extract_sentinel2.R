@@ -36,6 +36,9 @@
 #' @param base_sentinel2_dir A character string representing the base directory for Sentinel-2 imagery.
 #' @param workers Number of parallel workers for the downloads. Downloads are network-bound, so more
 #' workers than cores helps (e.g. twice the cores).
+#' @param screen_workers Number of parallel workers for the clear-sky screening (SCL read at 20 m).
+#'   The reads wait on the network, not the CPU, so more workers than cores help. NULL (default): three
+#'   times `workers`, at most 48.
 #' @param process_workers Number of workers for checking, mosaicking and the coverages after the
 #' download, which are CPU- and memory-bound. NULL (default): `workers`, but at most the cores
 #' available to the R session (`parallelly::availableCores()`, which respects Slurm allocations).
@@ -114,6 +117,7 @@ extract_sentinel2 <- function(aoi,
                             bands = "model",
                             model_file = NULL,
                             process_workers = NULL,
+                            screen_workers = NULL,
                             temp_dir = NULL) {
 
   # Bands to download: the user's choice, completed with the bands snowman and the model need
@@ -263,6 +267,7 @@ extract_sentinel2 <- function(aoi,
                                min_clear = min_clear, groups = groups, max_per_month = max_per_month,
                                max_retries = max_retries, retry_rounds = retry_rounds, retry_wait = retry_wait,
                                http_retries = http_retries, http_retry_delay = http_retry_delay,
+                               screen_workers = screen_workers,
                                bands = bands)
   }
   gc()
@@ -535,7 +540,8 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
                                    minclouds = NULL, min_clear = 0.05, area_sentinel2_dir, workers,
                                    groups = NULL, max_per_month = NULL,
                                    max_retries = 5, retry_rounds = 2, retry_wait = 60,
-                                   http_retries = 10, http_retry_delay = 5, bands = s2_band_key) {
+                                   http_retries = 10, http_retry_delay = 5, bands = s2_band_key,
+                                   screen_workers = NULL) {
 
   rejected_screen <- NULL
   # Search (all pages, retried if the API is busy)
@@ -654,7 +660,8 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
       grid <- s2_grid(it_obj, aoi, epsg)
       qa_url <- function(x) make_vsicurl_url_s2(x$assets$SCL$href)
       screen <- screen_acquisitions(feats, acq_items, qa_url, qa_class_s2, grid$exte, 20, sf::st_crs(aoi)$wkt,
-                                    label = "tile", prio = itst$area[match(ids_new, itst$.item_id)])
+                                    label = "tile", prio = itst$area[match(ids_new, itst$.item_id)],
+                                    fill_value = 0, workers = screen_pool_size(screen_workers, workers))
       kp <- strsplit(as.character(excl_groups), "_")
       open_acq <- unique(vapply(kp, function(z) if (length(z) >= 4) paste(z[1], z[3], z[4], sep = "_") else NA_character_,
                                 character(1)))

@@ -44,6 +44,13 @@
 #' @param base_landsat_dir A character string representing the base directory for Landsat imagery.
 #' @param workers Number of parallel workers for the downloads. Downloads are network-bound, so more
 #' workers than cores helps (e.g. twice the cores).
+#' @param screen_res Resolution (m) at which the QA band is read for the clear-sky screening (default
+#'   120): the internal overview of the cloud-optimised GeoTIFF nearest to it is read, one or two
+#'   blocks per file instead of all full-resolution blocks of the AOI. The values are checked for bit
+#'   patterns that only averaged overviews give; such acquisitions are read again at full resolution.
+#'   NULL or 30: full resolution.
+#' @param screen_workers Number of parallel workers for the screening. The reads wait on the network,
+#'   not the CPU, so more workers than cores help. NULL (default): three times `workers`, at most 48.
 #' @param process_workers Number of workers for checking the images and the coverages after the
 #' download, which are CPU- and memory-bound. NULL (default): `workers`, but at most the cores
 #' available to the R session (`parallelly::availableCores()`, which respects Slurm allocations).
@@ -81,6 +88,8 @@ extract_landsat <- function(aoi,
                             http_retries = 10,
                             http_retry_delay = 5,
                             process_workers = NULL,
+                            screen_res = 120,
+                            screen_workers = NULL,
                             temp_dir = NULL) {
 
   # --- 1. PORTABLE PARALLEL SETUP (Final, Stable Version) ---
@@ -202,7 +211,8 @@ extract_landsat <- function(aoi,
                                excl_scenes = open_scenes,
                                sats = sats, area_landsat_dir = area_landsat_dir, minclouds = minclouds,
                                min_clear = min_clear, max_retries = max_retries, retry_rounds = retry_rounds, retry_wait = retry_wait,
-                               http_retries = http_retries, http_retry_delay = http_retry_delay)
+                               http_retries = http_retries, http_retry_delay = http_retry_delay,
+                               screen_res = screen_res, screen_workers = screen_workers)
   }
   gc()
   # acquisitions skipped by the clear-sky screen: recorded as rejected, so they are not checked again
@@ -368,7 +378,8 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
                                  start_date, end_date, months = 1:12,
                                  minclouds = NULL, min_clear = 0.05, area_landsat_dir, workers,
                                  max_retries = 5, retry_rounds = 2, retry_wait = 60,
-                                 http_retries = 10, http_retry_delay = 5) {
+                                 http_retries = 10, http_retry_delay = 5, screen_res = 120,
+                                 screen_workers = NULL) {
 
   # Mapping satellites
   sat_map <- c("LT04"="landsat-4", "LT05"="landsat-5", "LE07"="landsat-7", "LC08"="landsat-8", "LC09"="landsat-9")
@@ -442,7 +453,9 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     })), error = function(e) NULL, finally = suppressMessages(sf::sf_use_s2(s2_old)))
     if (!is.null(prio) && length(prio) != length(it_obj$features)) prio <- NULL
     screen <- screen_acquisitions(it_obj$features, acq_items, qa_url, qa_class_landsat, grid$exte, grid$reso,
-                                  sf::st_crs(aoi)$wkt, label = "WRS row", prio = prio)
+                                  sf::st_crs(aoi)$wkt, label = "WRS row", prio = prio, coarse = screen_res,
+                                  fill_value = 1, check_bits = TRUE,
+                                  workers = screen_pool_size(screen_workers, workers))
     open_acq <- unique(vapply(strsplit(excl_scenes, "_"), function(z) paste(z[1], substr(z[2], 1, 3), z[3], sep = "_"),
                               character(1)))
     screen$keep <- !screen$ok | screen$acq %in% open_acq | screen$clear >= min_clear

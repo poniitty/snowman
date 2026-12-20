@@ -367,70 +367,157 @@ qa_class_s2 <- function(v) {
 
 # One acquisition: read the QA band of each of its tiles on the AOI grid and decide. Self-contained
 # (runs on parallel workers). `urls`: vsicurl URLs of the QA band per tile; `ids`: item ids.
-screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retries = 3, prio = NULL) {
+# `coarse`: read at this resolution (AOI CRS units) through GDAL warp, which takes the internal
+# overview of the cloud-optimised GeoTIFF nearest to it: one or two blocks (often a single HTTP
+# request) instead of the full-resolution blocks of the AOI. Only valid if the overviews were made by
+# nearest neighbour (averaged bit flags are meaningless): `check_bits` (Landsat QA_PIXEL) then tests
+# the values - an odd value other than 1 (fill) cannot occur in QA_PIXEL, where only a few dozen
+# distinct values occur, but about half of averaged values are odd and they take many values - and the
+# acquisition is read again at full resolution if more than 0.1 % are odd or there are over 150 values.
+# `fill_value`: the QA value of no data, written outside the tile.
+screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retries = 3, prio = NULL,
+                                   coarse = NULL, fill_value = 1, check_bits = FALSE) {
   cloud_gdal_env()
-  template <- terra::rast(extent = terra::ext(exte), resolution = reso, crs = crs_wkt)
-  n <- terra::ncell(template)
-  read1 <- function(u) {
-    for (k in seq_len(max_retries)) {
-      v <- try({
-        r <- terra::rast(u)
-        cut_ext <- terra::ext(terra::project(terra::as.polygons(terra::ext(template), crs = terra::crs(template)),
-                                             terra::crs(r))) + 2 * terra::res(r)[1]
-        rc <- terra::crop(r, cut_ext, snap = "out")
-        terra::values(terra::project(rc, template, method = "near"), mat = FALSE)
-      }, silent = TRUE)
-      if (!inherits(v, "try-error")) return(cls(v))
-      # a tile that does not reach the AOI at all cannot be cropped: no data, not a failure
-      if (grepl("do not overlap|no overlap|extents do not", as.character(v), ignore.case = TRUE)) return(rep(0L, n))
-      if (k < max_retries) Sys.sleep(5 * 2^(k - 1) * stats::runif(1, 0.75, 1.25))
-    }
-    NULL
+  e <- unname(as.vector(terra::ext(exte)))
+  read_full <- function(u, template) {
+    r <- terra::rast(u)
+    cut_ext <- terra::ext(terra::project(terra::as.polygons(terra::ext(template), crs = terra::crs(template)),
+                                         terra::crs(r))) + 2 * terra::res(r)[1]
+    rc <- terra::crop(r, cut_ext, snap = "out")
+    terra::values(terra::project(rc, template, method = "near"), mat = FALSE)
   }
-  # tiles in order of their catalogue overlap with the AOI (largest first); reading stops once the AOI
-  # is covered with data, so a second row or tile is read only where the first leaves a gap
-  ord <- if (is.null(prio)) seq_along(urls) else order(-prio)
-  covered <- rep(FALSE, n); clear <- rep(FALSE, n); need <- character(0)
-  for (j in ord) {
-    x <- read1(urls[j])
-    if (is.null(x)) return(list(ok = FALSE, ids = ids, need = ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_))
-    add <- x > 0L & !covered
-    if (sum(add) >= max(1, 0.001 * n)) {
-      need <- c(need, ids[j])
-      covered <- covered | x > 0L
-      clear <- clear | x == 2L
+  read_coarse <- function(u) {
+    f <- tempfile(fileext = ".tif"); on.exit(unlink(f), add = TRUE)
+    sf::gdal_utils("warp", u, f, quiet = TRUE,
+                   options = c("-t_srs", crs_wkt, "-te", e[1], e[3], e[2], e[4], "-tr", coarse, coarse,
+                               "-r", "near", "-dstnodata", fill_value, "-overwrite"))
+    v <- terra::values(terra::rast(f), mat = FALSE)
+    if (check_bits) {
+      w <- v[!is.na(v) & v != fill_value]
+      if (length(w) && (mean(w %% 2 == 1) > 0.001 || length(unique(w)) > 150)) stop("snowman_overview_not_nearest")
     }
-    if (mean(covered) >= 0.999) break
+    v
   }
-  list(ok = TRUE, ids = ids, need = need, fill = mean(!covered), cloud = mean(covered & !clear), clear = mean(clear))
+  run <- function(coarse) {
+    if (is.null(coarse)) {
+      template <- terra::rast(extent = terra::ext(e), resolution = reso, crs = crs_wkt)
+      n <- terra::ncell(template)
+    }
+    read1 <- function(u) {
+      for (k in seq_len(max_retries)) {
+        v <- try(if (is.null(coarse)) read_full(u, template) else read_coarse(u), silent = TRUE)
+        if (!inherits(v, "try-error")) return(cls(v))
+        if (grepl("snowman_overview_not_nearest", as.character(v))) stop("snowman_overview_not_nearest")
+        # a tile that does not reach the AOI at all cannot be cropped: no data, not a failure
+        if (is.null(coarse) && grepl("do not overlap|no overlap|extents do not", as.character(v), ignore.case = TRUE))
+          return(rep(0L, n))
+        if (k < max_retries) Sys.sleep(5 * 2^(k - 1) * stats::runif(1, 0.75, 1.25))
+      }
+      NULL
+    }
+    # tiles in order of their catalogue overlap with the AOI (largest first); reading stops once the AOI
+    # is covered with data, so a second row or tile is read only where the first leaves a gap
+    ord <- if (is.null(prio)) seq_along(urls) else order(-prio)
+    covered <- NULL; clear <- NULL; need <- character(0)
+    for (j in ord) {
+      x <- read1(urls[j])
+      if (is.null(x)) return(list(ok = FALSE, ids = ids, need = ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_))
+      if (is.null(covered)) { covered <- rep(FALSE, length(x)); clear <- covered }
+      add <- x > 0L & !covered
+      if (sum(add) >= max(1, 0.001 * length(x))) {
+        need <- c(need, ids[j])
+        covered <- covered | x > 0L
+        clear <- clear | x == 2L
+      }
+      if (mean(covered) >= 0.999) break
+    }
+    list(ok = TRUE, ids = ids, need = need, fill = mean(!covered), cloud = mean(covered & !clear),
+         clear = mean(clear), coarse = !is.null(coarse))
+  }
+  if (is.null(coarse) || coarse <= reso) return(run(NULL))
+  tryCatch(run(coarse), error = function(err) {
+    if (grepl("snowman_overview_not_nearest", conditionMessage(err))) run(NULL) else stop(err)
+  })
 }
 
-# All acquisitions, in parallel (the current future plan) and in batches. features: STAC items;
-# acq: acquisition key per item; qa_url: function(item) -> vsicurl URL of its QA band. Returns a data
-# frame per acquisition (acq, ok, fill, cloud, clear) with attribute "need": ids of the tiles needed.
-screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt, label = "scene", prio = NULL) {
+# All acquisitions, in parallel. A pool of `workers` workers (NULL: the current future plan) is kept
+# busy: a new acquisition starts as soon as one is done, so a slow read or a retry holds up only its
+# own worker. The reads wait on the network, not the CPU, so more workers than cores help. A worker
+# that stops leaves its acquisition unscreened (downloaded and checked as before); the pool is
+# restarted, and after three restarts the rest is left unscreened. features: STAC items; acq:
+# acquisition key per item; qa_url: function(item) -> vsicurl URL of its QA band. Returns a data frame
+# per acquisition (acq, ok, fill, cloud, clear) with attribute "need": ids of the tiles needed.
+screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt, label = "scene", prio = NULL,
+                                coarse = NULL, fill_value = 1, check_bits = FALSE, workers = NULL) {
   ids <- vapply(features, function(x) as.character(x$id), character(1))
   urls <- vapply(features, function(x) tryCatch(qa_url(x), error = function(e) NA_character_), character(1))
   groups <- split(seq_along(features), acq)
   if (is.null(prio)) prio <- rep(0, length(features))
   jobs <- lapply(groups, function(ix) list(urls = urls[ix], ids = ids[ix], prio = prio[ix]))
-  n_workers <- future::nbrOfWorkers()
-  bsize <- max(20L, 8L * n_workers)
-  batches <- split(seq_along(jobs), ceiling(seq_along(jobs) / bsize))
+  if (!is.null(workers) && workers != future::nbrOfWorkers()) {
+    restore <- use_workers(workers)
+    on.exit(restore(), add = TRUE)
+  }
+  k <- future::nbrOfWorkers()
   message("Checking the AOI for clear sky in ", length(jobs), " acquisition(s) (", length(features), " ", label,
-          "(s)) from their QA band only")
-  t0 <- Sys.time(); res <- vector("list", length(jobs))
-  for (bi in seq_along(batches)) {
-    ix <- batches[[bi]]
-    rb <- tryCatch(future.apply::future_lapply(jobs[ix], function(j)
-      screen_one_acquisition(j$urls, j$ids, cls, exte, reso, crs_wkt, prio = j$prio), future.seed = TRUE,
-      future.packages = "terra", future.scheduling = 1), error = function(e) NULL)
-    if (is.null(rb)) rb <- lapply(jobs[ix], function(j)    # a worker stopped: these are not screened
-      list(ok = FALSE, ids = j$ids, need = j$ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_))
-    res[ix] <- rb
-    if (bi %% 5 == 0 || bi == length(batches))
-      message(sprintf("  %d of %d acquisitions checked (%.1f min)", max(ix), length(jobs),
+          "(s)) from their QA band only", if (!is.null(coarse) && coarse > reso) paste0(", at ", coarse, " m"),
+          ", ", k, " worker(s)")
+  unscreened <- function(j) list(ok = FALSE, ids = j$ids, need = j$ids, fill = NA_real_, cloud = NA_real_,
+                                 clear = NA_real_, coarse = FALSE)
+  t0 <- Sys.time(); t_msg <- t0; res <- vector("list", length(jobs))
+  pending <- list(); nxt <- 1L; ndone <- 0L; restarts <- 0L
+  launch <- function(i) {
+    j <- jobs[[i]]
+    future::future(screen_one_acquisition(j$urls, j$ids, cls, exte, reso, crs_wkt, prio = j$prio,
+                                          coarse = coarse, fill_value = fill_value, check_bits = check_bits),
+                   seed = TRUE, packages = c("terra", "sf"))
+  }
+  while (ndone < length(jobs)) {
+    while (length(pending) < k && nxt <= length(jobs)) {
+      f <- tryCatch(launch(nxt), error = function(e) e)
+      if (inherits(f, "error")) { res[[nxt]] <- unscreened(jobs[[nxt]]); ndone <- ndone + 1L }
+      else pending[[as.character(nxt)]] <- f
+      nxt <- nxt + 1L
+    }
+    if (!length(pending)) next
+    done <- vapply(pending, future::resolved, logical(1))
+    if (!any(done)) { Sys.sleep(0.05); next }
+    broken <- FALSE
+    for (nm in names(pending)[done]) {
+      i <- as.integer(nm)
+      v <- tryCatch(future::value(pending[[nm]]), error = function(e) e)
+      if (inherits(v, "error")) {
+        res[[i]] <- unscreened(jobs[[i]])
+        broken <- broken || inherits(v, "FutureError")
+      } else res[[i]] <- v
+      pending[[nm]] <- NULL; ndone <- ndone + 1L
+    }
+    if (broken) {                                   # a worker stopped: collect the others, restart the pool
+      for (nm in names(pending)) {
+        i <- as.integer(nm)
+        v <- tryCatch(future::value(pending[[nm]]), error = function(e) e)
+        res[[i]] <- if (inherits(v, "error")) unscreened(jobs[[i]]) else v
+        ndone <- ndone + 1L
+      }
+      pending <- list(); restarts <- restarts + 1L
+      if (restarts > 3) {
+        message("  workers keep stopping: the remaining ", length(jobs) - nxt + 1L,
+                " acquisition(s) are downloaded without the check")
+        for (i in seq.int(nxt, length.out = length(jobs) - nxt + 1L)) res[[i]] <- unscreened(jobs[[i]])
+        ndone <- length(jobs); break
+      }
+      message("  a worker stopped: restarting the ", k, " workers")
+      old <- future::plan(); future::plan(future::sequential); future::plan(old)
+    }
+    if (as.numeric(difftime(Sys.time(), t_msg, units = "secs")) >= 60 || ndone == length(jobs)) {
+      t_msg <- Sys.time()
+      message(sprintf("  %d of %d acquisitions checked (%.1f min)", ndone, length(jobs),
                       as.numeric(difftime(Sys.time(), t0, units = "mins"))))
+    }
+  }
+  if (!is.null(coarse) && coarse > reso) {
+    nf <- sum(vapply(res, function(r) isTRUE(r$ok) && !isTRUE(r$coarse), logical(1)))
+    if (nf) message("  ", nf, " acquisition(s) read at full resolution (their overviews are not nearest-neighbour)")
   }
   out <- data.frame(acq = names(groups), ok = vapply(res, `[[`, logical(1), "ok"),
                     fill = vapply(res, `[[`, numeric(1), "fill"), cloud = vapply(res, `[[`, numeric(1), "cloud"),
