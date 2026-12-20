@@ -1,5 +1,12 @@
 # snowman (development version)
 
+## Screening diagnostics
+
+* The progress lines of the clear-sky screening give the median and maximum time per acquisition, the
+  number of acquisitions with failed reads and the most common error. `imagery/lss_screen_log.csv`
+  (`s2s_screen_log.csv`) lists for every acquisition: checked or not, clear share, seconds, reads,
+  failed reads, whether read at the coarse resolution, and the error.
+
 ## Fixes to the clear-sky screening (since 1f51750)
 
 * The 120 m read counted pixels outside the scene as clear: the USGS QA_PIXEL files do not declare

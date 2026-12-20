@@ -661,7 +661,8 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
       qa_url <- function(x) make_vsicurl_url_s2(x$assets$SCL$href)
       screen <- screen_acquisitions(feats, acq_items, qa_url, qa_class_s2, grid$exte, 20, sf::st_crs(aoi)$wkt,
                                     label = "tile", prio = itst$area[match(ids_new, itst$.item_id)],
-                                    fill_value = 0, workers = screen_pool_size(screen_workers, workers))
+                                    fill_value = 0, workers = screen_pool_size(screen_workers, workers),
+                                    log_file = file.path(area_sentinel2_dir, "s2s_screen_log.csv"))
       kp <- strsplit(as.character(excl_groups), "_")
       open_acq <- unique(vapply(kp, function(z) if (length(z) >= 4) paste(z[1], z[3], z[4], sep = "_") else NA_character_,
                                 character(1)))

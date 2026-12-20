@@ -456,7 +456,8 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     screen <- screen_acquisitions(it_obj$features, acq_items, qa_url, qa_class_landsat, grid$exte, grid$reso,
                                   sf::st_crs(aoi)$wkt, label = "WRS row", prio = prio, coarse = screen_res,
                                   fill_value = 1, check_bits = TRUE,
-                                  workers = screen_pool_size(screen_workers, workers))
+                                  workers = screen_pool_size(screen_workers, workers),
+                                  log_file = file.path(area_landsat_dir, "lss_screen_log.csv"))
     open_acq <- unique(vapply(strsplit(excl_scenes, "_"), function(z) paste(z[1], substr(z[2], 1, 3), z[3], sep = "_"),
                               character(1)))
     screen$keep <- !screen$ok | screen$acq %in% open_acq | screen$clear >= min_clear

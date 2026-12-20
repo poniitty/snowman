@@ -391,9 +391,16 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
   }
   read_coarse <- function(u) {
     f <- tempfile(fileext = ".tif"); on.exit(unlink(f), add = TRUE)
-    sf::gdal_utils("warp", u, f, quiet = TRUE,
+    gdal_msgs <- character(0)
+    withCallingHandlers(sf::gdal_utils("warp", u, f, quiet = TRUE,
                    options = c("-t_srs", crs_wkt, "-te", e[1], e[3], e[2], e[4], "-tr", coarse, coarse,
-                               "-r", "near", "-dstnodata", dst_nodata, "-overwrite"))
+                               "-r", "near", "-dstnodata", dst_nodata, "-overwrite")),
+      warning = function(w) { gdal_msgs <<- c(gdal_msgs, conditionMessage(w)); invokeRestart("muffleWarning") },
+      error = function(e) {
+        # sf reports only "an error occured": opening the file with terra gives GDAL's reason
+        why <- tryCatch({ terra::rast(u); "the file opens with terra" }, error = function(e2) conditionMessage(e2))
+        stop(paste(c(conditionMessage(e), utils::tail(gdal_msgs, 2), why), collapse = " | "), call. = FALSE)
+      })
     v <- terra::values(terra::rast(f), mat = FALSE)
     if (check_bits) {
       w <- v[!is.na(v) & v != fill_value]
@@ -401,7 +408,7 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
     }
     v
   }
-  last_err <- NA_character_
+  last_err <- NA_character_; n_reads <- 0L; n_fail <- 0L; t_start <- Sys.time()
   run <- function(coarse) {
     if (is.null(coarse)) {
       template <- terra::rast(extent = terra::ext(e), resolution = reso, crs = crs_wkt)
@@ -409,8 +416,12 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
     }
     read1 <- function(u) {
       for (k in seq_len(max_retries)) {
+        n_reads <<- n_reads + 1L
         v <- try(if (is.null(coarse)) read_full(u, template) else read_coarse(u), silent = TRUE)
-        if (inherits(v, "try-error")) last_err <<- trimws(as.character(v))
+        if (inherits(v, "try-error")) {
+          n_fail <<- n_fail + 1L
+          last_err <<- trimws(as.character(v))
+        }
         if (!inherits(v, "try-error")) return(cls(v))
         if (grepl("snowman_overview_not_nearest", as.character(v))) stop("snowman_overview_not_nearest")
         # a tile that does not reach the AOI at all cannot be cropped: no data, not a failure
@@ -440,10 +451,14 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
     list(ok = TRUE, ids = ids, need = need, fill = mean(!covered), cloud = mean(covered & !clear),
          clear = mean(clear), coarse = !is.null(coarse))
   }
-  if (is.null(coarse) || coarse <= reso) return(run(NULL))
-  tryCatch(run(coarse), error = function(err) {
-    if (grepl("snowman_overview_not_nearest", conditionMessage(err))) run(NULL) else stop(err)
-  })
+  out <- if (is.null(coarse) || coarse <= reso) run(NULL) else
+    tryCatch(run(coarse), error = function(err) {
+      if (grepl("snowman_overview_not_nearest", conditionMessage(err))) run(NULL) else stop(err)
+    })
+  out$secs <- as.numeric(difftime(Sys.time(), t_start, units = "secs"))
+  out$reads <- n_reads; out$failed_reads <- n_fail
+  if (is.null(out$err)) out$err <- if (n_fail) last_err else NA_character_
+  out
 }
 
 # All acquisitions, in parallel. A pool of `workers` workers (NULL: the current future plan) is kept
@@ -454,7 +469,7 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
 # acquisition key per item; qa_url: function(item) -> vsicurl URL of its QA band. Returns a data frame
 # per acquisition (acq, ok, fill, cloud, clear) with attribute "need": ids of the tiles needed.
 screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt, label = "scene", prio = NULL,
-                                coarse = NULL, fill_value = 1, check_bits = FALSE, workers = NULL) {
+                                coarse = NULL, fill_value = 1, check_bits = FALSE, workers = NULL, log_file = NULL) {
   ids <- vapply(features, function(x) as.character(x$id), character(1))
   urls <- vapply(features, function(x) tryCatch(qa_url(x), error = function(e) NA_character_), character(1))
   groups <- split(seq_along(features), acq)
@@ -530,8 +545,14 @@ screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt,
     }
     if (as.numeric(difftime(Sys.time(), t_msg, units = "secs")) >= 60 || ndone == length(jobs)) {
       t_msg <- Sys.time()
-      message(sprintf("  %d of %d acquisitions checked (%.1f min)", ndone, length(jobs),
-                      as.numeric(difftime(Sys.time(), t0, units = "mins"))))
+      got <- res[!vapply(res, is.null, logical(1))]
+      secs <- vapply(got, function(r) if (is.null(r$secs)) NA_real_ else r$secs, numeric(1))
+      nfail <- vapply(got, function(r) if (is.null(r$failed_reads)) 0L else as.integer(r$failed_reads), integer(1))
+      message(sprintf("  %d of %d acquisitions checked (%.1f min); per acquisition median %.1f s, max %.0f s; %d with failed reads",
+                      ndone, length(jobs), as.numeric(difftime(Sys.time(), t0, units = "mins")),
+                      stats::median(secs, na.rm = TRUE), suppressWarnings(max(secs, na.rm = TRUE)), sum(nfail > 0)))
+      errs <- stats::na.omit(vapply(got, function(r) if (is.null(r$err)) NA_character_ else r$err, character(1)))
+      if (length(errs)) message("    most common error: ", substr(names(sort(table(errs), decreasing = TRUE))[1], 1, 300))
     }
   }
   if (!is.null(coarse) && coarse > reso) {
@@ -542,6 +563,15 @@ screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt,
                     fill = vapply(res, `[[`, numeric(1), "fill"), cloud = vapply(res, `[[`, numeric(1), "cloud"),
                     clear = vapply(res, `[[`, numeric(1), "clear"), stringsAsFactors = FALSE)
   attr(out, "need") <- unlist(lapply(res, `[[`, "need"))
+  if (!is.null(log_file)) {
+    num <- function(r, k) if (is.null(r[[k]])) NA_real_ else as.numeric(r[[k]])
+    lg <- data.frame(acq = names(groups), ok = out$ok, clear = out$clear,
+                     secs = vapply(res, num, numeric(1), "secs"), reads = vapply(res, num, numeric(1), "reads"),
+                     failed_reads = vapply(res, num, numeric(1), "failed_reads"),
+                     coarse = vapply(res, function(r) isTRUE(r$coarse), logical(1)),
+                     error = vapply(res, function(r) if (is.null(r$err)) NA_character_ else substr(r$err, 1, 500), character(1)))
+    try(utils::write.csv(lg, log_file, row.names = FALSE), silent = TRUE)
+  }
   out
 }
 
