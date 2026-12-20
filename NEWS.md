@@ -1,5 +1,13 @@
 # snowman (development version)
 
+## Fix: slow screening pool (since 1f51750)
+
+* Each acquisition was its own parallel job, and future searched the code for the job's variables
+  every time. In RStudio on Roihu that took about 2 s per job in the main session, so the 16 workers
+  waited (30 acquisitions per minute, though a read took 0.2 s). The jobs now carry an explicit list of
+  their variables (no search) and up to four acquisitions each: in a test, the main session spent
+  0.7 s on 300 acquisitions instead of about 10 s.
+
 ## Screening diagnostics
 
 * The progress lines of the clear-sky screening give the median and maximum time per acquisition, the

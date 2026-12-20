@@ -486,18 +486,29 @@ screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt,
   unscreened <- function(j) list(ok = FALSE, ids = j$ids, need = j$ids, fill = NA_real_, cloud = NA_real_,
                                  clear = NA_real_, coarse = FALSE)
   t0 <- Sys.time(); t_msg <- t0; res <- vector("list", length(jobs))
+  # jobs of a few acquisitions each; the globals are given explicitly: letting future search the
+  # expression for them took up to seconds per job in RStudio sessions and left the workers idle
+  per_job <- max(1L, min(4L, ceiling(length(jobs) / (8L * k))))
+  chunks <- split(seq_along(jobs), ceiling(seq_along(jobs) / per_job))
+  sone <- screen_one_acquisition
   pending <- list(); nxt <- 1L; ndone <- 0L; restarts <- 0L
-  launch <- function(i) {
-    j <- jobs[[i]]
-    future::future(screen_one_acquisition(j$urls, j$ids, cls, exte, reso, crs_wkt, prio = j$prio,
-                                          coarse = coarse, fill_value = fill_value, check_bits = check_bits),
-                   seed = TRUE, packages = c("terra", "sf"))
+  launch <- function(ci) {
+    future::future(lapply(js, function(j) sone(j$urls, j$ids, cls, exte, reso, crs_wkt, prio = j$prio, coarse = coarse,
+                                               fill_value = fill_value, check_bits = check_bits)),
+                   globals = list(js = jobs[chunks[[ci]]], sone = sone, cls = cls, exte = exte, reso = reso,
+                                  crs_wkt = crs_wkt, coarse = coarse, fill_value = fill_value, check_bits = check_bits),
+                   packages = c("snowman", "terra", "sf"), seed = TRUE)
+  }
+  store <- function(ci, v) {
+    ix <- chunks[[ci]]
+    if (inherits(v, "error") || length(v) != length(ix)) for (i in ix) res[[i]] <<- unscreened(jobs[[i]])
+    else for (m in seq_along(ix)) res[[ix[m]]] <<- v[[m]]
+    ndone <<- ndone + length(ix)
   }
   while (ndone < length(jobs)) {
-    while (length(pending) < k && nxt <= length(jobs)) {
+    while (length(pending) < k && nxt <= length(chunks)) {
       f <- tryCatch(launch(nxt), error = function(e) e)
-      if (inherits(f, "error")) { res[[nxt]] <- unscreened(jobs[[nxt]]); ndone <- ndone + 1L }
-      else pending[[as.character(nxt)]] <- f
+      if (inherits(f, "error")) store(nxt, f) else pending[[as.character(nxt)]] <- f
       nxt <- nxt + 1L
     }
     if (!length(pending)) next
@@ -505,26 +516,18 @@ screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt,
     if (!any(done)) { Sys.sleep(0.05); next }
     broken <- FALSE
     for (nm in names(pending)[done]) {
-      i <- as.integer(nm)
       v <- tryCatch(future::value(pending[[nm]]), error = function(e) e)
-      if (inherits(v, "error")) {
-        res[[i]] <- unscreened(jobs[[i]])
-        broken <- broken || inherits(v, "FutureError")
-      } else res[[i]] <- v
-      pending[[nm]] <- NULL; ndone <- ndone + 1L
+      broken <- broken || inherits(v, "FutureError")
+      store(as.integer(nm), v)
+      pending[[nm]] <- NULL
     }
     if (broken) {                                   # a worker stopped: collect the others, restart the pool
-      for (nm in names(pending)) {
-        i <- as.integer(nm)
-        v <- tryCatch(future::value(pending[[nm]]), error = function(e) e)
-        res[[i]] <- if (inherits(v, "error")) unscreened(jobs[[i]]) else v
-        ndone <- ndone + 1L
-      }
+      for (nm in names(pending)) store(as.integer(nm), tryCatch(future::value(pending[[nm]]), error = function(e) e))
       pending <- list(); restarts <- restarts + 1L
       if (restarts > 3) {
-        message("  workers keep stopping: the remaining ", length(jobs) - nxt + 1L,
-                " acquisition(s) are downloaded without the check")
-        for (i in seq.int(nxt, length.out = length(jobs) - nxt + 1L)) res[[i]] <- unscreened(jobs[[i]])
+        rest <- unlist(chunks[seq.int(nxt, length.out = length(chunks) - nxt + 1L)])
+        message("  workers keep stopping: the remaining ", length(rest), " acquisition(s) are downloaded without the check")
+        for (i in rest) res[[i]] <- unscreened(jobs[[i]])
         ndone <- length(jobs); break
       }
       message("  a worker stopped: restarting the ", k, " workers")
