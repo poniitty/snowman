@@ -398,6 +398,7 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
     }
     v
   }
+  last_err <- NA_character_
   run <- function(coarse) {
     if (is.null(coarse)) {
       template <- terra::rast(extent = terra::ext(e), resolution = reso, crs = crs_wkt)
@@ -406,6 +407,7 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
     read1 <- function(u) {
       for (k in seq_len(max_retries)) {
         v <- try(if (is.null(coarse)) read_full(u, template) else read_coarse(u), silent = TRUE)
+        if (inherits(v, "try-error")) last_err <<- trimws(as.character(v))
         if (!inherits(v, "try-error")) return(cls(v))
         if (grepl("snowman_overview_not_nearest", as.character(v))) stop("snowman_overview_not_nearest")
         # a tile that does not reach the AOI at all cannot be cropped: no data, not a failure
@@ -421,7 +423,8 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
     covered <- NULL; clear <- NULL; need <- character(0)
     for (j in ord) {
       x <- read1(urls[j])
-      if (is.null(x)) return(list(ok = FALSE, ids = ids, need = ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_))
+      if (is.null(x)) return(list(ok = FALSE, ids = ids, need = ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_,
+                                  coarse = FALSE, err = last_err))
       if (is.null(covered)) { covered <- rep(FALSE, length(x)); clear <- covered }
       add <- x > 0L & !covered
       if (sum(add) >= max(1, 0.001 * length(x))) {
@@ -509,6 +512,19 @@ screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt,
       message("  a worker stopped: restarting the ", k, " workers")
       old <- future::plan(); future::plan(future::sequential); future::plan(old)
     }
+    # nothing readable at all (network, URL signing, GDAL settings): stop early and say why, instead
+    # of retrying every acquisition; the rest is downloaded as before (where the same error will show)
+    if (ndone >= 2L * k && ndone >= 20L && ndone < length(jobs)) {
+      got <- res[!vapply(res, is.null, logical(1))]
+      if (!any(vapply(got, function(r) isTRUE(r$ok), logical(1)))) {
+        errs <- unique(stats::na.omit(vapply(got, function(r) if (is.null(r$err)) NA_character_ else r$err, character(1))))
+        message("  none of the first ", ndone, " acquisitions could be read; the check is stopped. Error: ",
+                if (length(errs)) substr(errs[1], 1, 400) else "unknown")
+        for (nm in names(pending)) tryCatch(future::value(pending[[nm]]), error = function(e) NULL)
+        for (i in which(vapply(res, is.null, logical(1)))) res[[i]] <- unscreened(jobs[[i]])
+        ndone <- length(jobs); break
+      }
+    }
     if (as.numeric(difftime(Sys.time(), t_msg, units = "secs")) >= 60 || ndone == length(jobs)) {
       t_msg <- Sys.time()
       message(sprintf("  %d of %d acquisitions checked (%.1f min)", ndone, length(jobs),
@@ -531,8 +547,13 @@ screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt,
 # probes for side-car files (.aux.xml, .ovr, .msk) that do not exist on the Planetary Computer, and the
 # header is read in small pieces. Values already set by the user are kept.
 cloud_gdal_env <- function() {
+  # CPL_VSIL_CURL_ALLOWED_EXTENSIONS must not be set: GDAL tests the extension on the text before the
+  # first "?", which for the option form used here (/vsicurl?pc_url_signing=yes&...&url=...) is
+  # "/vsicurl", so every file "does not exist". Earlier versions of snowman set it in the session:
+  # that value is removed.
+  if (identical(Sys.getenv("CPL_VSIL_CURL_ALLOWED_EXTENSIONS"), ".tif,.TIF,.tiff,.TIFF"))
+    Sys.unsetenv("CPL_VSIL_CURL_ALLOWED_EXTENSIONS")
   opts <- c(GDAL_DISABLE_READDIR_ON_OPEN = "EMPTY_DIR",
-            CPL_VSIL_CURL_ALLOWED_EXTENSIONS = ".tif,.TIF,.tiff,.TIFF",
             GDAL_INGESTED_BYTES_AT_OPEN = "65536",
             GDAL_HTTP_MERGE_CONSECUTIVE_RANGES = "YES",
             GDAL_HTTP_MULTIPLEX = "YES",

@@ -1,5 +1,14 @@
 # snowman (development version)
 
+## Fix: no Landsat file could be read (since d9fc6bb)
+
+* CPL_VSIL_CURL_ALLOWED_EXTENSIONS, set among the COG settings, made GDAL refuse every file opened by
+  the signed Planetary Computer form (`/vsicurl?pc_url_signing=yes&...&url=...`): GDAL tests the
+  extension on the text before the first "?". All QA reads and all downloads failed. It is no longer
+  set, and the value set by those versions is removed from the session.
+* The screening stops when none of the first acquisitions can be read and reports the error, instead
+  of retrying every acquisition.
+
 ## Faster clear-sky screening
 
 * Landsat QA bands are read at `screen_res` (new argument, default 120 m) through GDAL warp, which
@@ -48,7 +57,7 @@
   stops once the AOI is covered with data (a second WRS row is read only where the first leaves a gap).
 * GDAL settings for cloud-optimised GeoTIFFs over HTTP in every worker (screening and downloads): no
   directory listing and no probes for side-car files on opening a file, the header read in one
-  request, HTTP/2 multiplexing (GDAL_DISABLE_READDIR_ON_OPEN, CPL_VSIL_CURL_ALLOWED_EXTENSIONS,
+  request, HTTP/2 multiplexing (GDAL_DISABLE_READDIR_ON_OPEN,
   GDAL_INGESTED_BYTES_AT_OPEN, GDAL_HTTP_MERGE_CONSECUTIVE_RANGES, GDAL_HTTP_MULTIPLEX). Values set by
   the user are kept.
 * `extract_landsat()` reports the time of the catalogue search, the checks, mosaicking and coverages.
