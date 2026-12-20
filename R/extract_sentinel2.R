@@ -37,8 +37,8 @@
 #' @param workers Number of parallel workers for the downloads. Downloads are network-bound, so more
 #' workers than cores helps (e.g. twice the cores).
 #' @param screen_workers Number of parallel workers for the clear-sky screening (SCL read at 20 m).
-#'   The reads wait on the network, not the CPU, so more workers than cores help. NULL (default): three
-#'   times `workers`, at most 48.
+#'   NULL (default): the download workers (`workers`). Other values start a separate set of workers,
+#'   which takes several seconds per worker.
 #' @param process_workers Number of workers for checking, mosaicking and the coverages after the
 #' download, which are CPU- and memory-bound. NULL (default): `workers`, but at most the cores
 #' available to the R session (`parallelly::availableCores()`, which respects Slurm allocations).

@@ -49,8 +49,9 @@
 #'   blocks per file instead of all full-resolution blocks of the AOI. The values are checked for bit
 #'   patterns that only averaged overviews give; such acquisitions are read again at full resolution.
 #'   NULL or 30: full resolution.
-#' @param screen_workers Number of parallel workers for the screening. The reads wait on the network,
-#'   not the CPU, so more workers than cores help. NULL (default): three times `workers`, at most 48.
+#' @param screen_workers Number of parallel workers for the screening. NULL (default): the download
+#'   workers (`workers`). Other values start a separate set of workers, which takes several seconds
+#'   per worker; on Roihu 48 workers were slower than 16.
 #' @param process_workers Number of workers for checking the images and the coverages after the
 #' download, which are CPU- and memory-bound. NULL (default): `workers`, but at most the cores
 #' available to the R session (`parallelly::availableCores()`, which respects Slurm allocations).

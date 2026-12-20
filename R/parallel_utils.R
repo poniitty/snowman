@@ -38,10 +38,9 @@ snowman_temp_dir <- function(temp_dir, default) {
   d
 }
 
-# Internal: workers for the clear-sky screening, which waits on the network: `screen_workers`, else
-# three times the download workers (at most 48); 1 stays 1.
+# Internal: workers for the clear-sky screening: `screen_workers` if given, else NULL (the plan of the
+# downloads as it is: starting workers costs more than more workers save).
 screen_pool_size <- function(screen_workers, workers) {
-  if (!is.null(screen_workers)) return(max(1L, as.integer(screen_workers)))
-  w <- max(1L, as.integer(workers))
-  if (w <= 1L) 1L else min(48L, 3L * w)
+  if (is.null(screen_workers)) return(NULL)
+  max(1L, as.integer(screen_workers))
 }

@@ -1,5 +1,15 @@
 # snowman (development version)
 
+## Fixes to the clear-sky screening (since 1f51750)
+
+* The 120 m read counted pixels outside the scene as clear: the USGS QA_PIXEL files do not declare
+  their fill value 1 as no data, so writing 1 outside the tile made GDAL rewrite every fill pixel to 0
+  (clear). Outside the tile 65535 is now written (read as no data). With the AOI across a scene edge
+  the fill share at 120 m now matches 30 m (0.720 vs 0.7195; before: 0.40).
+* The screening uses the download workers by default (`screen_workers = NULL`). Starting another set
+  of workers took longer than it saved: on Roihu 16 workers started in about 1.2 min, 48 in about 3 min
+  (on 16 cores), with the same throughput afterwards.
+
 ## Fix: no Landsat file could be read (since d9fc6bb)
 
 * CPL_VSIL_CURL_ALLOWED_EXTENSIONS, set among the COG settings, made GDAL refuse every file opened by

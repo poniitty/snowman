@@ -374,9 +374,12 @@ qa_class_s2 <- function(v) {
 # the values - an odd value other than 1 (fill) cannot occur in QA_PIXEL, where only a few dozen
 # distinct values occur, but about half of averaged values are odd and they take many values - and the
 # acquisition is read again at full resolution if more than 0.1 % are odd or there are over 150 values.
-# `fill_value`: the QA value of no data, written outside the tile.
+# `fill_value`: the QA value of no data. `dst_nodata`: the value written outside the tile, which must
+# not occur in the QA band and must classify as no data (65535: bit 0 set). It must not be the fill
+# value itself: the USGS QA_PIXEL files do not declare 1 as no data, and GDAL then rewrites every
+# fill pixel 1 to 0, which reads as clear.
 screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retries = 3, prio = NULL,
-                                   coarse = NULL, fill_value = 1, check_bits = FALSE) {
+                                   coarse = NULL, fill_value = 1, check_bits = FALSE, dst_nodata = 65535) {
   cloud_gdal_env()
   e <- unname(as.vector(terra::ext(exte)))
   read_full <- function(u, template) {
@@ -390,7 +393,7 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
     f <- tempfile(fileext = ".tif"); on.exit(unlink(f), add = TRUE)
     sf::gdal_utils("warp", u, f, quiet = TRUE,
                    options = c("-t_srs", crs_wkt, "-te", e[1], e[3], e[2], e[4], "-tr", coarse, coarse,
-                               "-r", "near", "-dstnodata", fill_value, "-overwrite"))
+                               "-r", "near", "-dstnodata", dst_nodata, "-overwrite"))
     v <- terra::values(terra::rast(f), mat = FALSE)
     if (check_bits) {
       w <- v[!is.na(v) & v != fill_value]
