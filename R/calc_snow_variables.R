@@ -258,7 +258,8 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
   rtemp <- rast(st[[1]]) # empty template with the image geometry
   
   img_dates <- ymd(str_split_i(image_df$file, "_", 4))
-  doys <- yday(img_dates)
+  # the snow-season curve is a 365-day cycle: 31 December of a leap year (day 366) counts as day 365
+  doys <- pmin(yday(img_dates), 365L)
   years <- year(img_dates)
   
   # Parallel backend: CPU-bound, at most as many workers as cores
