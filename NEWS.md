@@ -1,5 +1,9 @@
 # snowman (development version)
 
+* `OUTPUTS.md`: the files of a site, their layers and columns, units and interpretation.
+* `calc_snow_variables()`: 31 December of a leap year counts as day 365 (it stopped with "subscript
+  out of bounds" when the images included that date).
+
 ## Fix: re-runs downloaded the same WRS rows again
 
 * Mosaicked WRS rows keep the first row's file name and the other rows' files are deleted, so a re-run

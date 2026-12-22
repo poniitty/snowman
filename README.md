@@ -133,6 +133,8 @@ snow_vars <- rast(file.path(base_landsat_path, site, "snow_variables.tif"))
 
 ## The snow metrics
 
+Every file snowman writes (images, scene tables, predictors, classifications, snow variables, geolocation check), its layers or columns and units: [OUTPUTS.md](OUTPUTS.md).
+
 For each pixel, snowman fits a binomial generalised additive model (a cyclic spline over the day of year) to the snow and no-snow observations from all images of the period. Each observation is weighted by its classification probability. The fitted curve gives, for every day of the year, how often the pixel is snow-covered on that day across the years.
 
 | Layer | Meaning |
