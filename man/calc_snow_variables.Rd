@@ -149,15 +149,10 @@ image_df <- extract_landsat(aoi = aoi_point,
 # Calculate other geospatial information for the classifier
 calc_predictors(image_df, site_name = site, base_landsat_dir = base_landsat_path)
 
-# Download pretrained Random forest classifier
-download_model(model_names = "LC08",
-               model_dir = base_landsat_path)
-
-# Run the classification across imagery
+# Run the classification across imagery (with the models that come with the package)
 lss <- classify_landsat(image_df, 
                         site_name = site, 
-                        base_landsat_dir = base_landsat_path, 
-                        model_dir = base_landsat_path, 
+                        base_landsat_dir = base_landsat_path,
                         workers = n_workers)
 
 # Calculate snow variables over the AOI based on the classified imagery

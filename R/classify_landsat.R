@@ -38,15 +38,10 @@
 #' # Calculate other geospatial information for the classifier
 #' calc_predictors(image_df, site_name = site, base_landsat_dir = base_landsat_path)
 #' 
-#' # Download pretrained Random forest classifier
-#' download_model(model_names = "LC08",
-#'                model_dir = base_landsat_path)
-#' 
-#' # Run the classification across imagery
+#' # Run the classification across imagery (with the models that come with the package)
 #' lss <- classify_landsat(image_df, 
 #'                         site_name = site, 
-#'                         base_landsat_dir = base_landsat_path, 
-#'                         model_dir = base_landsat_path, 
+#'                         base_landsat_dir = base_landsat_path,
 #'                         workers = n_workers)
 #' 
 #' # Calculate snow variables over the AOI based on the classified imagery
@@ -62,7 +57,7 @@
 #' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 #' }
 #' @export
-#' @import rstac dplyr sf terra lubridate stringr parallel tibble solartime randomForestSRC
+#' @import rstac dplyr sf terra lubridate stringr parallel tibble
 classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = NULL, workers = 1, force = FALSE) {
   # Define directories for predictors and classifications
   predictor_dir <- paste0(base_landsat_dir, "/", site_name, "/predictors")
@@ -153,9 +148,7 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
       paral = TRUE,
       mod7 = mod7, mod5 = mod5, mod8 = mod8
     )},
-    future.packages = c("dplyr", "sf", "terra", "lubridate",
-                        "solartime", "randomForestSRC",
-                        if (any(vapply(list(mod5, mod7, mod8), function(m) isTRUE(m$type == "lightgbm"), logical(1)))) "lightgbm"),
+    future.packages = c("dplyr", "sf", "terra", "lubridate", model_packages(mod5, mod7, mod8)),
     future.seed = TRUE,
     future.scheduling = 10
   )
@@ -252,28 +245,13 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
       # Calculate hillshade if it is used in the model
       if ("hillshade" %in% mod_vars) {
         dem <- terra::rast(dem_path(predictor_dir))
-        lat <- st_coordinates(st_transform(st_centroid(st_as_sf(st_as_sfc(st_bbox(dem)))), 4326))[1, "Y"]
-        lon <- st_coordinates(st_transform(st_centroid(st_as_sf(st_as_sfc(st_bbox(dem)))), 4326))[1, "X"]
-        time <- ymd_hms(paste(str_split(gsub(".tif", "", imageid), "_")[[1]][4],
-                              str_split(gsub(".tif", "", imageid), "_")[[1]][8]))
-
-        sa <- computeSunPositionDoyHour(doy = yday(time), hour = hour(time)+(minute(time)/60),
-                                        latDeg = lat, longDeg = lon, timeZone = 0L)
-
+        cen <- st_coordinates(st_transform(st_centroid(st_as_sfc(st_bbox(dem))), 4326))
+        sun <- landsat_sun(imageid, lon = cen[1, "X"], lat = cen[1, "Y"])
         hill <- shade(terra::terrain(dem, "slope", unit = "radians"),
-                      terra::terrain(dem, "aspect", unit = "radians"),
-                      (sa[3] * (180 / pi)), (sa[4] * (180 / pi)))
+                      terra::terrain(dem, "aspect", unit = "radians"), sun$elev, sun$az)
         esaw <- terra::rast(paste0(predictor_dir, "/ESAW.tif"))
         hill[esaw > 0.2] <- median(terra::values(hill, mat = FALSE), na.rm = TRUE)
-
-        if (sum(is.na(terra::values(hill, mat = FALSE))) > 0) {
-          repeat {
-            hill <- terra::focal(hill, 5, "mean", na.policy = "only", na.rm = TRUE)
-            if (sum(is.na(terra::values(hill, mat = FALSE))) == 0) {
-              break
-            }
-          }
-        }
+        hill <- fill_missing(hill)
 
         r[["hillshade"]] <- hill
       }
@@ -301,6 +279,11 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
         # Only the differences the model uses (directly) are calculated.
         img_layers <- if (satid %in% c("LC08", "LC09")) paste0("B", 1:7) else c("B2", "B3", "B4", "B5", "B6", "B7", "B10")
         md_names <- paste0("mr_diff_", c("B1", "B2", "B3", "B4", "B5", "B6", "B7"))
+        # The surface temperature of Collection 2 is missing wherever its emissivity source (ASTER GED) has no
+        # data: the same blocks of pixels in every scene, up to ~10 % of a site. The Landsat 4-7 models use it
+        # (above), so those pixels had no class in any TM / ETM+ scene. The gaps are filled from the
+        # surroundings (they are at most some hundred metres wide).
+        if ("B10" %in% img_layers[md_names %in% mod_vars]) r[["B10"]] <- fill_from_near(r[["B10"]], !is.na(r[["B5"]]))
         for (k in which(md_names %in% mod_vars)) {
           x <- mr[[k]] - r[[img_layers[k]]]
           names(x) <- md_names[k]
@@ -482,6 +465,30 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
       }
     } else { return(NULL) }
   } else { return(NULL) }
+}
+
+# Internal: fill the missing cells of a layer inside `where` from their surroundings: means over blocks of 5,
+# 15, 45, ... cells, interpolated to the cells, the finest block size that has data near the cell. Nothing is
+# filled if the layer has no data at all.
+fill_from_near <- function(x, where) {
+  need <- terra::ifel(is.na(x) & where, 1, NA)
+  if (terra::global(need, "notNA")[1, 1] == 0 || terra::global(x, "notNA")[1, 1] == 0) return(x)
+  out <- x
+  f <- 5
+  repeat {
+    a <- terra::aggregate(x, f, "mean", na.rm = TRUE)
+    b <- terra::resample(a, x, method = "bilinear")
+    out <- terra::ifel(is.na(out) & where, b, out)
+    left <- terra::global(terra::ifel(is.na(out) & where, 1, NA), "notNA")[1, 1]
+    if (left == 0) break
+    if (f >= max(dim(x)[1:2])) {                              # corners the interpolation does not reach
+      out <- terra::ifel(is.na(out) & where, terra::global(x, "mean", na.rm = TRUE)[1, 1], out)
+      break
+    }
+    f <- f * 3
+  }
+  names(out) <- names(x)
+  out
 }
 
 # Internal: the layers of the Landsat band pairs (normalised differences), in the order the models were

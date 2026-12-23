@@ -59,6 +59,11 @@ to the site and mosaicked over the WRS rows that cover it. One GeoTIFF per acqui
 | `QA_PIXEL` | pixel quality bits (fill, cloud, cloud shadow, snow, water, confidences) | see USGS Collection 2 QA |
 | `QA_RADSAT` | radiometric saturation bits | |
 
+Where two WRS rows overlap, reflectances and temperature are averaged and the two QA layers are taken from the
+first row that has data. Images made before this (up to version 0.2.0) have averaged QA values there, which are
+meaningless: `repair_landsat_qa()` finds and replaces them. A saturated band (bright snow in the visible bands of
+TM and ETM+) has the value 65535.
+
 TM and ETM+ images have 9 layers, OLI 10. They are numbered by their own band designations (TM
 `SR_B4` is NIR, OLI `SR_B5`). The median images and classifiers align them (see
 [Predictors](#predictors-predictors)).
@@ -139,12 +144,14 @@ One GeoTIFF per image, same name and grid as the image, `INT1U`, 6 layers:
 
 | Layer | Content | Unit |
 |---|---|---|
-| `class` | the most probable class: 1 land, 2 water, 3 snow, 4 cloud, 5 artificial (built-up) | class |
+| `class` | the most probable class: 1 land, 2 water, 3 snow, 4 cloud, 5 image artefact (Landsat 4-5 only) | class |
 | `land`, `water`, `snow`, `cloud`, `artif` | class probability from the classifier | % (0-100) |
 
 - No-data where the image has no data.
 - The probabilities sum to about 100 (rounding).
-- The classifiers are random forest or LightGBM models trained per sensor. Besides the bands they
+- TM and ETM+: where the surface temperature is missing (fixed blocks of pixels), it is filled from the
+  surroundings before the classification.
+- The classifiers are LightGBM models trained per sensor. Besides the bands they
   use the static predictors (`COPDEM`, `slope`, `ESALC`, `ESAW`) and the median images.
 - **Caution:** because of those static predictors, the water and snow probabilities carry the
   site's usual pattern even when an image is of another place or garbled. Check the geolocation
