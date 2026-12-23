@@ -880,8 +880,10 @@ qa_pixel_invalid <- function(q) {
   bit <- function(i) bitwAnd(q, bitwShiftL(1L, i)) > 0
   conf <- function(i) bitwAnd(bitwShiftR(q, i), 3L)
   cloud <- conf(8); shadow <- conf(10); snow <- conf(12); cirrus <- conf(14)
+  # (the USGS tables list Landsat 8 / 9 "medium-confidence cloud with shadow", 24088, with the cloud flag set)
+  flag <- bit(3) & !(cloud == 2L & bit(4))
   bad <- bit(0) | cloud == 0L | shadow %in% c(0L, 2L) | snow %in% c(0L, 2L) | cirrus == 2L |
-    bit(3) != (cloud == 3L) | bit(4) != (shadow == 3L) | bit(5) != (snow == 3L) | bit(2) != (cirrus == 3L)
+    flag != (cloud == 3L) | bit(4) != (shadow == 3L) | bit(5) != (snow == 3L) | bit(2) != (cirrus == 3L)
   !is.na(q) & q != 1L & bad
 }
 

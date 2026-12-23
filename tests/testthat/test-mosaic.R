@@ -18,7 +18,7 @@ test_that("WRS rows are mosaicked without mixing the quality flags", {
 })
 
 test_that("impossible QA_PIXEL values are recognised, real ones are not", {
-  real <- c(1, 21824, 21826, 21888, 21952, 22018, 22080, 22280, 23826, 23888, 30048, 54596, 55052,      # OLI
+  real <- c(1, 21824, 21826, 21888, 21952, 22018, 22080, 22280, 23826, 23888, 24088, 30048, 54596, 55052, # OLI
             5440, 5442, 5504, 5698, 5896, 7440, 7698, 7696, 13600, 13858, 13856)                        # TM, ETM+
   expect_false(any(qa_pixel_invalid(real)))
   mix <- utils::combn(c(1, 21824, 22280, 23888, 30048), 2, function(z) floor(mean(z)))
