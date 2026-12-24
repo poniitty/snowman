@@ -1,4 +1,4 @@
-# snowman (development version)
+# snowman 0.2.1 (2026-12-24)
 
 ## Landsat fixes that change results: repair or classify existing sites again
 
