@@ -276,6 +276,8 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
         # of the models: for Landsat 4-7 the training images had no B1 layer, so the 7 median bands
         # (B1-B7) were paired with the image layers B2, B3, B4, B5, B6, B7, B10. The Landsat 4-7
         # models rely on these shifted differences (e.g. LE07 mr_diff_B7 = median B7 - B10).
+        # The shift was not intended. Models retrained with matching bands (median B2-B7 minus image B2-B7, no B1
+        # and no temperature) need the matching pairs here, too: change the models and this line together.
         # Only the differences the model uses (directly) are calculated.
         img_layers <- if (satid %in% c("LC08", "LC09")) paste0("B", 1:7) else c("B2", "B3", "B4", "B5", "B6", "B7", "B10")
         md_names <- paste0("mr_diff_", c("B1", "B2", "B3", "B4", "B5", "B6", "B7"))

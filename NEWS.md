@@ -9,11 +9,14 @@
   with two rows, on average 14 % of their pixels. The flags now come from the first row that has
   data. ruska reads the flags; snowman's median images and classifier use them too. The new function
   `repair_landsat_qa()` finds the affected images of an existing site and downloads them again.
-* **Pixels without surface temperature** had no class in any TM and ETM+ scene, because the models of
-  these sensors use the temperature: it is missing in fixed blocks of pixels where its emissivity source has
-  gaps (8 % of the pixels at Kilpisjarvi, 11 % at Kilimanjaro). The gaps are now filled from the
-  surroundings (in scenes where the real temperature was hidden, 99.9 % of the pixels got the same class). Run
-  `classify_landsat(force = TRUE)` for the TM and ETM+ scenes of existing sites.
+* **Pixels without surface temperature** had no class in any TM and ETM+ scene. The models of these sensors
+  use the temperature, although it was never meant to be a predictor: the differences from the monthly median
+  image are paired one band off in their training data, so that `mr_diff_B7` is the median B7 minus the
+  temperature (see "Landsat classification" below). The temperature is missing in fixed blocks of pixels where
+  its emissivity source has gaps (8 % of the pixels at Kilpisjarvi, 11 % at Kilimanjaro). The gaps are now
+  filled from the surroundings (in scenes where the real temperature was hidden, 99.9 % of the pixels got the
+  same class). Run `classify_landsat(force = TRUE)` for the TM and ETM+ scenes of existing sites. Models
+  retrained with matching bands need no temperature.
 * **Sun azimuth of the hillshade predictor** was mirrored (morning sun in the west) at sites where the
   overpass falls on the previous UTC day (east of about 150 degrees E: New Zealand, eastern
   Australia, Kamchatka). The sun position is now calculated in snowman.
