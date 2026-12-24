@@ -1,13 +1,13 @@
 Package: snowman
 Type: Package
 Title: Calculate Snow Cover Duration Across Landscapes Based on Satellite Imagery
-Version: 0.2.0
+Version: 0.2.1
 Authors@R: 
     person("Pekka", "Niittynen", , "poniitty@gmail.com", role = c("aut", "cre"),
            comment = c(ORCID = "0000-0002-7290-029X"))
 Maintainer: Pekka Niittynen <poniitty@gmail.com>
 Description: This R package calculates snow cover duration across landscapes based on open satellite imagery at fine spatial resolutions.
-License: GNU General Public License
+License: GPL-3
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 LazyData: true
@@ -18,25 +18,20 @@ Imports:
     future.apply,
     sf,
     lubridate,
-    lwgeom,
     stringr,
     parallel,
     parallelly,
-    randomForestSRC,
     rstac,
-    solartime,
     terra,
     tibble,
     readr,
     stats,
+    utils,
     mgcv,
-    purrr,
-    tidyr,
-    zoo,
-    ggplot2,
     lightgbm (>= 4.0.0),
     RhpcBLASctl
 Suggests:
+    randomForestSRC,
     testthat (>= 3.0.0)
 Depends: 
     R (>= 3.5)

@@ -38,15 +38,10 @@
 #' # Calculate other geospatial information for the classifier
 #' calc_predictors(image_df, site_name = site, base_landsat_dir = base_landsat_path)
 #' 
-#' # Download pretrained Random forest classifier
-#' download_model(model_names = "LC08",
-#'                model_dir = base_landsat_path)
-#' 
-#' # Run the classification across imagery
+#' # Run the classification across imagery (with the models that come with the package)
 #' lss <- classify_landsat(image_df, 
 #'                         site_name = site, 
-#'                         base_landsat_dir = base_landsat_path, 
-#'                         model_dir = base_landsat_path, 
+#'                         base_landsat_dir = base_landsat_path,
 #'                         workers = n_workers)
 #' 
 #' # Calculate snow variables over the AOI based on the classified imagery
@@ -62,7 +57,7 @@
 #' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 #' }
 #' @export
-#' @import rstac dplyr sf terra lubridate stringr parallel tibble solartime randomForestSRC
+#' @import rstac dplyr sf terra lubridate stringr parallel tibble
 classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = NULL, workers = 1, force = FALSE) {
   # Define directories for predictors and classifications
   predictor_dir <- paste0(base_landsat_dir, "/", site_name, "/predictors")
@@ -153,9 +148,7 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
       paral = TRUE,
       mod7 = mod7, mod5 = mod5, mod8 = mod8
     )},
-    future.packages = c("dplyr", "sf", "terra", "lubridate",
-                        "solartime", "randomForestSRC",
-                        if (any(vapply(list(mod5, mod7, mod8), function(m) isTRUE(m$type == "lightgbm"), logical(1)))) "lightgbm"),
+    future.packages = c("dplyr", "sf", "terra", "lubridate", model_packages(mod5, mod7, mod8)),
     future.seed = TRUE,
     future.scheduling = 10
   )
@@ -209,26 +202,13 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
     satid <- image_df %>% dplyr::filter(file == imageid) %>% dplyr::pull(satid)
     
     # Select the appropriate model variables based on the satellite ID
-    if (satid %in% c("LT05", "LT04")) {
-      mod_vars <- mod5$vars
-    } else if (satid == "LE07") {
-      mod_vars <- mod7$vars
-    } else if (satid %in% c("LC08", "LC09")) {
-      mod_vars <- mod8$vars
-    }
+    mod <- if (satid %in% c("LT05", "LT04")) mod5 else if (satid == "LE07") mod7 else mod8
+    mod_vars <- mod$vars
     
     # Read the Landsat image raster
     r <- terra::rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", imageid))
     
-    # Set the band names for Landsat 8 and 9 imagery
-    if (satid %in% c("LC08", "LC09")) {
-      names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-    } else {
-      rr <- r[[1]]
-      rr[] <- 0
-      r <- c(rr, r)
-      names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-    }
+    r <- landsat_bands(r, satid, b1 = 0)
     
     # Mask pixels with QA value of 0
     r[r[["QA"]] == 0] <- NA
@@ -252,28 +232,13 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
       # Calculate hillshade if it is used in the model
       if ("hillshade" %in% mod_vars) {
         dem <- terra::rast(dem_path(predictor_dir))
-        lat <- st_coordinates(st_transform(st_centroid(st_as_sf(st_as_sfc(st_bbox(dem)))), 4326))[1, "Y"]
-        lon <- st_coordinates(st_transform(st_centroid(st_as_sf(st_as_sfc(st_bbox(dem)))), 4326))[1, "X"]
-        time <- ymd_hms(paste(str_split(gsub(".tif", "", imageid), "_")[[1]][4],
-                              str_split(gsub(".tif", "", imageid), "_")[[1]][8]))
-
-        sa <- computeSunPositionDoyHour(doy = yday(time), hour = hour(time)+(minute(time)/60),
-                                        latDeg = lat, longDeg = lon, timeZone = 0L)
-
+        cen <- st_coordinates(st_transform(st_centroid(st_as_sfc(st_bbox(dem))), 4326))
+        sun <- landsat_sun(imageid, lon = cen[1, "X"], lat = cen[1, "Y"])
         hill <- shade(terra::terrain(dem, "slope", unit = "radians"),
-                      terra::terrain(dem, "aspect", unit = "radians"),
-                      (sa[3] * (180 / pi)), (sa[4] * (180 / pi)))
+                      terra::terrain(dem, "aspect", unit = "radians"), sun$elev, sun$az)
         esaw <- terra::rast(paste0(predictor_dir, "/ESAW.tif"))
         hill[esaw > 0.2] <- median(terra::values(hill, mat = FALSE), na.rm = TRUE)
-
-        if (sum(is.na(terra::values(hill, mat = FALSE))) > 0) {
-          repeat {
-            hill <- terra::focal(hill, 5, "mean", na.policy = "only", na.rm = TRUE)
-            if (sum(is.na(terra::values(hill, mat = FALSE))) == 0) {
-              break
-            }
-          }
-        }
+        hill <- fill_missing(hill)
 
         r[["hillshade"]] <- hill
       }
@@ -294,13 +259,18 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
         mo_use <- avail_mo[which.min(mo_dist)]
         mr <- terra::rast(paste0(predictor_dir, "/medianlandsat_", mo_use, ".tif"))
 
-        # Median image minus the image, band by band in layer order, exactly as in the training data
-        # of the models: for Landsat 4-7 the training images had no B1 layer, so the 7 median bands
-        # (B1-B7) were paired with the image layers B2, B3, B4, B5, B6, B7, B10. The Landsat 4-7
-        # models rely on these shifted differences (e.g. LE07 mr_diff_B7 = median B7 - B10).
+        # Median image minus the image, for the band pairs the model was trained with (see median_pairs()).
         # Only the differences the model uses (directly) are calculated.
-        img_layers <- if (satid %in% c("LC08", "LC09")) paste0("B", 1:7) else c("B2", "B3", "B4", "B5", "B6", "B7", "B10")
+        img_layers <- median_pairs(satid, mod)
         md_names <- paste0("mr_diff_", c("B1", "B2", "B3", "B4", "B5", "B6", "B7"))
+        # The surface temperature of Collection 2 is missing wherever its emissivity source (ASTER GED) has no
+        # data: the same blocks of pixels in every scene, up to ~10 % of a site. The Landsat 4-7 models use it
+        # (above), so those pixels had no class in any TM / ETM+ scene. The gaps are filled from the
+        # surroundings; an image without any temperature gets 0, the value of a missing temperature in the
+        # training data.
+        if ("B10" %in% img_layers[md_names %in% mod_vars]) {
+          r[["B10"]] <- fill_from_near(r[["B10"]], !is.na(r[["B5"]]), none = 0)
+        }
         for (k in which(md_names %in% mod_vars)) {
           x <- mr[[k]] - r[[img_layers[k]]]
           names(x) <- md_names[k]
@@ -433,13 +403,6 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
 
         # PREDICTIONS
         # (random forest or LightGBM models: see s2_model(); predicted with s2_predict_probs())
-        if (satid %in% c("LT05", "LT04")) {
-          mod <- mod5
-        } else if (satid == "LE07") {
-          mod <- mod7
-        } else {
-          mod <- mod8
-        }
         mod <- s2_model_load(mod, threads = if (paral) 1 else NULL)
         if (paral) release_core_binding()
         
@@ -482,6 +445,65 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
       }
     } else { return(NULL) }
   } else { return(NULL) }
+}
+
+# Internal: the image layers from which the mr_diff_B1 ... mr_diff_B7 predictors are made (median band minus image
+# band). A band belongs with its own median. In the training data of the Landsat 4-7 models made until
+# December 2026 (the random forests of April 2025, the LightGBM models of November) the images had no B1 layer, so
+# the 7 median bands were paired with the layers B2, B3, B4, B5, B6, B7 and B10 by mistake: mr_diff_B7 is the median
+# B7 minus the surface temperature. Those models need the same pairs here. They are known by the split points
+# of mr_diff_B7 (about -28000 instead of near 0); forests, and models without mr_diff_B7, by mr_diff_B1, which
+# TM and ETM+ do not have: leave it out of the training data of new models.
+median_pairs <- function(satid, mod) {
+  own <- paste0("B", 1:7)
+  if (satid %in% c("LC08", "LC09")) return(own)
+  shifted <- "mr_diff_B1" %in% mod$vars
+  if (mod$type == "lightgbm") {
+    txt <- strsplit(mod$model, "\n", fixed = TRUE)[[1]]
+    num <- function(key) as.numeric(unlist(strsplit(sub("^[^=]*=", "", txt[startsWith(txt, paste0(key, "="))]), " ")))
+    split_b7 <- num("threshold")[num("split_feature") == match("mr_diff_B7", mod$vars, nomatch = 0) - 1]
+    if (length(split_b7)) shifted <- stats::median(split_b7) < -15000
+  }
+  if (shifted) c(own[-1], "B10") else own
+}
+
+# Internal: the layers of a Landsat image (SR_*, ST_*, QA_PIXEL, QA_RADSAT, in this order) under the names of the
+# OLI bands: B1-B7, B10 (surface temperature), QA, RADSAT. TM and ETM+ have no coastal band: B1 gets the
+# value `b1`. The few scenes without a surface temperature product (L2SR instead of L2SP in the name) have one
+# layer less: B10 is empty there.
+landsat_bands <- function(r, satid, b1 = NA) {
+  const <- function(v) { x <- r[[1]]; x[] <- v; x }
+  oli <- satid %in% c("LC08", "LC09")
+  n <- terra::nlyr(r)
+  if (n == 8 + oli && !any(grepl("^ST_", names(r)))) r <- c(r[[seq_len(n - 2)]], const(NA), r[[(n - 1):n]])
+  if (!oli) r <- c(const(b1), r)
+  names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
+  r
+}
+
+# Internal: fill the missing cells of a layer inside `where` from their surroundings: means over blocks of 5,
+# 15, 45, ... cells, interpolated to the cells, the finest block size that has data near the cell. A layer
+# without any data gets the value `none`.
+fill_from_near <- function(x, where, none = NA) {
+  need <- terra::ifel(is.na(x) & where, 1, NA)
+  if (terra::global(need, "notNA")[1, 1] == 0) return(x)
+  if (terra::global(x, "notNA")[1, 1] == 0) return(stats::setNames(terra::ifel(where, none, NA), names(x)))
+  out <- x
+  f <- 5
+  repeat {
+    a <- terra::aggregate(x, f, "mean", na.rm = TRUE)
+    b <- terra::resample(a, x, method = "bilinear")
+    out <- terra::ifel(is.na(out) & where, b, out)
+    left <- terra::global(terra::ifel(is.na(out) & where, 1, NA), "notNA")[1, 1]
+    if (left == 0) break
+    if (f >= max(dim(x)[1:2])) {                              # corners the interpolation does not reach
+      out <- terra::ifel(is.na(out) & where, terra::global(x, "mean", na.rm = TRUE)[1, 1], out)
+      break
+    }
+    f <- f * 3
+  }
+  names(out) <- names(x)
+  out
 }
 
 # Internal: the layers of the Landsat band pairs (normalised differences), in the order the models were

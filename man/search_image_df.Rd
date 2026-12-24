@@ -13,15 +13,16 @@ search_image_df(site_name, base_landsat_dir, workers = 1)
 or the Sentinel-2 base directory).}
 
 \item{workers}{A numeric value representing the number of workers for parallel processing.
-Setting workers > 1 (default) enables parallel computing across multiple nodes.}
+Used only for images that are missing from the scene table.}
 }
 \value{
 A tibble containing the metadata of the previously downloaded scenes.
 }
 \description{
 This function extracts metadata from previously downloaded Landsat or Sentinel-2 imagery (the
-sensor is recognised from the file names). For Sentinel-2 it returns \code{imagery/s2s_final.csv},
-completed with any images on disk that are missing from it.
+sensor is recognised from the file names). It returns the scene table of the download functions
+(\code{imagery/lss_final.csv} for Landsat, \code{imagery/s2s_final.csv} for Sentinel-2), completed with any images
+on disk that are missing from it. Scenes whose images have been deleted since stay in the table.
 }
 \examples{
 \dontrun{
@@ -48,15 +49,10 @@ image_df <- extract_landsat(aoi = aoi_point,
 # Calculate other geospatial information for the classifier
 calc_predictors(image_df, site_name = site, base_landsat_dir = base_landsat_path)
 
-# Download pretrained Random forest classifier
-download_model(model_names = "LC08",
-               model_dir = base_landsat_path)
-
-# Run the classification across imagery
+# Run the classification across imagery (with the models that come with the package)
 lss <- classify_landsat(image_df, 
                         site_name = site, 
-                        base_landsat_dir = base_landsat_path, 
-                        model_dir = base_landsat_path, 
+                        base_landsat_dir = base_landsat_path,
                         workers = n_workers)
 
 # Calculate snow variables over the AOI based on the classified imagery

@@ -57,7 +57,7 @@
 #' `minclouds` if given). The search period is then the range of
 #' their dates. Used e.g. to download the scenes of labelled training data.
 #' @param max_per_month Optional maximum number of scenes per calendar month (over all years of the
-#' period). Scenes covering at least 95\% of the AOI are preferred, then those with the lowest
+#' period). Scenes covering at least 95% of the AOI are preferred, then those with the lowest
 #' catalogue cloud cover. Scenes already known for the site count towards the maximum, so a re-run
 #' does not add more. Used to limit the data volume, e.g. for the monthly median images of
 #' [calc_predictors_s2()]. NULL (default) = no limit.
@@ -66,7 +66,7 @@
 #' only (20 m). Clear = data that is not cloud, cloud shadow or cirrus (SCL 3, 8, 9, 10). An acquisition
 #' with less than `min_clear` of the AOI clear in the mosaic of its tiles is skipped and recorded in
 #' `s2s_rejected.csv`, so it is not checked again on a re-run. From the same SCL data, the tiles needed
-#' to cover the AOI are chosen (each needed tile adds at least 0.1 \% of the AOI with data), and all of
+#' to cover the AOI are chosen (each needed tile adds at least 0.1 % of the AOI with data), and all of
 #' them are downloaded. With `max_per_month`, acquisitions are ranked by this clear proportion. The
 #' downloaded images are checked once more with the same measure. With 0, only images without any
 #' data are rejected (e.g. to keep cloudy scenes of training data); NULL: no screening (check after the
@@ -75,7 +75,7 @@
 #' \itemize{
 #'   \item `"model"` (default): only the bands the classifier needs (see [s2_model_requirements()]): those
 #'   of its predictors and those snowman always needs (B02, B03, B04, B08, B11, SCL). With the current
-#'   model: B02, B03, B04, B06, B08, B11, B12 and SCL, about a third less data to download and 40\% less
+#'   model: B02, B03, B04, B06, B08, B11, B12 and SCL, about a third less data to download and 40% less
 #'   disk space than all bands. If no model is found, all bands are downloaded.
 #'   \item `"all"`: all 12 reflectance bands and SCL (e.g. to gather training data for a new model).
 #'   \item a character vector of bands, e.g. `c("B02", "B08")`: these, plus the bands snowman always
@@ -93,7 +93,7 @@
 #' them on a re-run covering their dates), or NULL if there are none. Scenes that could not be downloaded in this run
 #' are in `attr(result, "failed")`.
 #' @export
-#' @import rstac dplyr sf terra lubridate stringr parallel tibble readr ggplot2 future future.apply lwgeom
+#' @import rstac dplyr sf terra lubridate stringr parallel tibble readr future future.apply
 extract_sentinel2 <- function(aoi,
                             site_name,
                             aoi_size = 2,
