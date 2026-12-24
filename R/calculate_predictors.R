@@ -232,16 +232,7 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
       rr <- lapply(imagedf3$file, function(x) {
         
         sat_id <- imagedf3 %>% filter(file == x) %>% pull(satid)
-        r1 <- rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", x))
-        
-        if (sat_id %in% c("LC08", "LC09")) {
-          names(r1) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-        } else {
-          rr <- r1[[1]]
-          rr[] <- NA
-          r1 <- c(rr, r1)
-          names(r1) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-        }
+        r1 <- landsat_bands(rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", x)), sat_id)
         
         cmask <- r1[[1]]
         cmask[] <- qa_pixel_bit(values(r1[["QA"]], mat = FALSE), 3L)
@@ -320,16 +311,7 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
   
   rr <- lapply(imagedf2$file, function(x) {
     sat_id <- imagedf2 %>% filter(file == x) %>% pull(satid)
-    r <- rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", x))
-    
-    if (sat_id %in% c("LC08", "LC09")) {
-      names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-    } else {
-      rr <- r[[1]]
-      rr[] <- NA
-      r <- c(rr, r)
-      names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-    }
+    r <- landsat_bands(rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", x)), sat_id)
     r[r[["QA"]] == 0] <- NA
     r[[1:7]] <- r[[1:7]] * 2.75e-05 - 0.2
     

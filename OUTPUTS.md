@@ -150,7 +150,7 @@ One GeoTIFF per image, same name and grid as the image, `INT1U`, 6 layers:
 - No-data where the image has no data.
 - The probabilities sum to about 100 (rounding).
 - TM and ETM+: where the surface temperature is missing (fixed blocks of pixels), it is filled from the
-  surroundings before the classification.
+  surroundings before the classification (0 where a whole image has none).
 - The classifiers are LightGBM models trained per sensor. Besides the bands they
   use the static predictors (`COPDEM`, `slope`, `ESALC`, `ESAW`) and the median images.
 - **Caution:** because of those static predictors, the water and snow probabilities carry the

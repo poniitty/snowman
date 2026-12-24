@@ -213,15 +213,7 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
     # Read the Landsat image raster
     r <- terra::rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", imageid))
     
-    # Set the band names for Landsat 8 and 9 imagery
-    if (satid %in% c("LC08", "LC09")) {
-      names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-    } else {
-      rr <- r[[1]]
-      rr[] <- 0
-      r <- c(rr, r)
-      names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-    }
+    r <- landsat_bands(r, satid, b1 = 0)
     
     # Mask pixels with QA value of 0
     r[r[["QA"]] == 0] <- NA
@@ -284,8 +276,11 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
         # The surface temperature of Collection 2 is missing wherever its emissivity source (ASTER GED) has no
         # data: the same blocks of pixels in every scene, up to ~10 % of a site. The Landsat 4-7 models use it
         # (above), so those pixels had no class in any TM / ETM+ scene. The gaps are filled from the
-        # surroundings (they are at most some hundred metres wide).
-        if ("B10" %in% img_layers[md_names %in% mod_vars]) r[["B10"]] <- fill_from_near(r[["B10"]], !is.na(r[["B5"]]))
+        # surroundings; an image without any temperature gets 0, the value of a missing temperature in the
+        # training data.
+        if ("B10" %in% img_layers[md_names %in% mod_vars]) {
+          r[["B10"]] <- fill_from_near(r[["B10"]], !is.na(r[["B5"]]), none = 0)
+        }
         for (k in which(md_names %in% mod_vars)) {
           x <- mr[[k]] - r[[img_layers[k]]]
           names(x) <- md_names[k]
@@ -469,12 +464,27 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
   } else { return(NULL) }
 }
 
+# Internal: the layers of a Landsat image (SR_*, ST_*, QA_PIXEL, QA_RADSAT, in this order) under the names of the
+# OLI bands: B1-B7, B10 (surface temperature), QA, RADSAT. TM and ETM+ have no coastal band: B1 gets the
+# value `b1`. The few scenes without a surface temperature product (L2SR instead of L2SP in the name) have one
+# layer less: B10 is empty there.
+landsat_bands <- function(r, satid, b1 = NA) {
+  const <- function(v) { x <- r[[1]]; x[] <- v; x }
+  oli <- satid %in% c("LC08", "LC09")
+  n <- terra::nlyr(r)
+  if (n == 8 + oli && !any(grepl("^ST_", names(r)))) r <- c(r[[seq_len(n - 2)]], const(NA), r[[(n - 1):n]])
+  if (!oli) r <- c(const(b1), r)
+  names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
+  r
+}
+
 # Internal: fill the missing cells of a layer inside `where` from their surroundings: means over blocks of 5,
-# 15, 45, ... cells, interpolated to the cells, the finest block size that has data near the cell. Nothing is
-# filled if the layer has no data at all.
-fill_from_near <- function(x, where) {
+# 15, 45, ... cells, interpolated to the cells, the finest block size that has data near the cell. A layer
+# without any data gets the value `none`.
+fill_from_near <- function(x, where, none = NA) {
   need <- terra::ifel(is.na(x) & where, 1, NA)
-  if (terra::global(need, "notNA")[1, 1] == 0 || terra::global(x, "notNA")[1, 1] == 0) return(x)
+  if (terra::global(need, "notNA")[1, 1] == 0) return(x)
+  if (terra::global(x, "notNA")[1, 1] == 0) return(stats::setNames(terra::ifel(where, none, NA), names(x)))
   out <- x
   f <- 5
   repeat {
