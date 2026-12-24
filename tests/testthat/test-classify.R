@@ -44,3 +44,16 @@ test_that("the bands get the OLI names, also when the temperature layer is missi
     expect_equal(all(is.na(terra::values(a)[, "B1"])), tm)
   }
 })
+
+test_that("the median bands are paired with the image bands as in the training data of the model", {
+  own <- paste0("B", 1:7); shifted <- c("B2", "B3", "B4", "B5", "B6", "B7", "B10")
+  v <- function(s) readRDS(snowman_model_file(s))$vars
+  expect_equal(median_pairs("LC08", v("LC08")), own)
+  # the models of November 2026 were trained one band off; when they are replaced by models trained with
+  # matching bands (without mr_diff_B1), the pairs follow and these two lines go
+  expect_equal(median_pairs("LT05", v("TM05")), shifted)
+  expect_equal(median_pairs("LE07", v("LE07")), shifted)
+  new <- setdiff(v("TM05"), "mr_diff_B1")
+  expect_equal(median_pairs("LT05", new), own)
+  expect_equal(median_pairs("LE07", new), own)
+})
