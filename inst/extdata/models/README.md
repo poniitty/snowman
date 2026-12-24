@@ -12,6 +12,12 @@ Put the latest models here with these exact names:
 Each file is a `snowman::s2_model()` object (LightGBM or random forest), saved with
 `saveRDS(model, file, compress = TRUE)` by the model-fitting scripts.
 
+**TM and ETM+ models of November 2026:** the differences from the monthly median image (`mr_diff_*`) are
+paired one band off in their training data (`mr_diff_B7` = median B7 minus the surface temperature). In new
+training data, pair each band with its own median, and leave out `mr_diff_B1` (these sensors have no
+coastal band) and the temperature. `classify_landsat()` sees from the split points of `mr_diff_B7` which
+pairs a model needs, so new models only have to be put here.
+
 When the package is installed, this folder becomes `<library>/snowman/extdata/models/`, and the
 functions find the models with `snowman_model_file("LC08")` etc. A `model_dir` (classify_landsat) or
 `model_file` (Sentinel-2 functions) given by the user takes precedence.

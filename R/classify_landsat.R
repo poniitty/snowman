@@ -202,13 +202,8 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
     satid <- image_df %>% dplyr::filter(file == imageid) %>% dplyr::pull(satid)
     
     # Select the appropriate model variables based on the satellite ID
-    if (satid %in% c("LT05", "LT04")) {
-      mod_vars <- mod5$vars
-    } else if (satid == "LE07") {
-      mod_vars <- mod7$vars
-    } else if (satid %in% c("LC08", "LC09")) {
-      mod_vars <- mod8$vars
-    }
+    mod <- if (satid %in% c("LT05", "LT04")) mod5 else if (satid == "LE07") mod7 else mod8
+    mod_vars <- mod$vars
     
     # Read the Landsat image raster
     r <- terra::rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", imageid))
@@ -266,7 +261,7 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
 
         # Median image minus the image, for the band pairs the model was trained with (see median_pairs()).
         # Only the differences the model uses (directly) are calculated.
-        img_layers <- median_pairs(satid, mod_vars)
+        img_layers <- median_pairs(satid, mod)
         md_names <- paste0("mr_diff_", c("B1", "B2", "B3", "B4", "B5", "B6", "B7"))
         # The surface temperature of Collection 2 is missing wherever its emissivity source (ASTER GED) has no
         # data: the same blocks of pixels in every scene, up to ~10 % of a site. The Landsat 4-7 models use it
@@ -408,13 +403,6 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
 
         # PREDICTIONS
         # (random forest or LightGBM models: see s2_model(); predicted with s2_predict_probs())
-        if (satid %in% c("LT05", "LT04")) {
-          mod <- mod5
-        } else if (satid == "LE07") {
-          mod <- mod7
-        } else {
-          mod <- mod8
-        }
         mod <- s2_model_load(mod, threads = if (paral) 1 else NULL)
         if (paral) release_core_binding()
         
@@ -463,12 +451,20 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
 # band). A band belongs with its own median. In the training data of the Landsat 4-7 models made until
 # December 2026 (the random forests of April 2025, the LightGBM models of November) the images had no B1 layer, so
 # the 7 median bands were paired with the layers B2, B3, B4, B5, B6, B7 and B10 by mistake: mr_diff_B7 is the median
-# B7 minus the surface temperature. Those models need the same pairs here. They are known by mr_diff_B1, which
-# models trained with matching bands cannot have, as TM and ETM+ have no such band: leave it out of the
-# training data of new models.
-median_pairs <- function(satid, vars) {
+# B7 minus the surface temperature. Those models need the same pairs here. They are known by the split points
+# of mr_diff_B7 (about -28000 instead of near 0); forests, and models without mr_diff_B7, by mr_diff_B1, which
+# TM and ETM+ do not have: leave it out of the training data of new models.
+median_pairs <- function(satid, mod) {
   own <- paste0("B", 1:7)
-  if (satid %in% c("LC08", "LC09") || !"mr_diff_B1" %in% vars) own else c(own[-1], "B10")
+  if (satid %in% c("LC08", "LC09")) return(own)
+  shifted <- "mr_diff_B1" %in% mod$vars
+  if (mod$type == "lightgbm") {
+    txt <- strsplit(mod$model, "\n", fixed = TRUE)[[1]]
+    num <- function(key) as.numeric(unlist(strsplit(sub("^[^=]*=", "", txt[startsWith(txt, paste0(key, "="))]), " ")))
+    split_b7 <- num("threshold")[num("split_feature") == match("mr_diff_B7", mod$vars, nomatch = 0) - 1]
+    if (length(split_b7)) shifted <- stats::median(split_b7) < -15000
+  }
+  if (shifted) c(own[-1], "B10") else own
 }
 
 # Internal: the layers of a Landsat image (SR_*, ST_*, QA_PIXEL, QA_RADSAT, in this order) under the names of the

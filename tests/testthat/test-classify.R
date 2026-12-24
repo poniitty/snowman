@@ -47,13 +47,25 @@ test_that("the bands get the OLI names, also when the temperature layer is missi
 
 test_that("the median bands are paired with the image bands as in the training data of the model", {
   own <- paste0("B", 1:7); shifted <- c("B2", "B3", "B4", "B5", "B6", "B7", "B10")
-  v <- function(s) readRDS(snowman_model_file(s))$vars
-  expect_equal(median_pairs("LC08", v("LC08")), own)
-  # the models of November 2026 were trained one band off; when they are replaced by models trained with
-  # matching bands (without mr_diff_B1), the pairs follow and these two lines go
-  expect_equal(median_pairs("LT05", v("TM05")), shifted)
-  expect_equal(median_pairs("LE07", v("LE07")), shifted)
-  new <- setdiff(v("TM05"), "mr_diff_B1")
-  expect_equal(median_pairs("LT05", new), own)
-  expect_equal(median_pairs("LE07", new), own)
+  bundled <- function(s) readRDS(snowman_model_file(s))
+  expect_equal(median_pairs("LC08", bundled("LC08")), own)
+  # the TM and ETM+ models of November 2026 were trained one band off: these two lines go when they are replaced
+  expect_equal(median_pairs("LT05", bundled("TM05")), shifted)
+  expect_equal(median_pairs("LE07", bundled("LE07")), shifted)
+  # a LightGBM model shows it itself: mr_diff_B7 is the median minus the image, or minus the temperature
+  set.seed(1)
+  y <- rep(0:1, each = 300); d <- cbind(mr_diff_B1 = rnorm(600), mr_diff_B7 = rnorm(600, 5000 * y, 2000))
+  model <- function(x) {
+    b <- lightgbm::lgb.train(list(objective = "multiclass", num_class = 2, num_threads = 1, verbose = -1),
+                             lightgbm::lgb.Dataset(x, label = y), nrounds = 5)
+    s2_model(b, vars = colnames(x), classes = c("1", "3"))
+  }
+  expect_equal(median_pairs("LT05", model(d)), own)
+  d[, "mr_diff_B7"] <- d[, "mr_diff_B7"] - 30000
+  expect_equal(median_pairs("LE07", model(d)), shifted)
+  # forests, and models without mr_diff_B7: by mr_diff_B1
+  forest <- function(...) list(type = "rfsrc", vars = c(...))
+  expect_equal(median_pairs("LE07", forest("B2", "mr_diff_B1", "mr_diff_B7")), shifted)
+  expect_equal(median_pairs("LE07", forest("B2", "mr_diff_B7")), own)
+  expect_equal(median_pairs("LT05", model(cbind(B2 = y + d[, 1], mr_diff_B5 = d[, 2]))), own)
 })

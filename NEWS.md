@@ -17,7 +17,8 @@
   retrained with matching bands, which need no temperature, the gaps are filled from the surroundings (in
   scenes where the real temperature was hidden, 99.9 % of the pixels got the same class). An image without
   any temperature gets 0, the value of a missing temperature in the training data (same class in 98-99 %).
-  Run `classify_landsat(force = TRUE)` for the TM and ETM+ scenes of existing sites.
+  `classify_landsat()` sees from a model which pairs it was trained with, so retrained models only have to
+  be put in place. Run `classify_landsat(force = TRUE)` for the TM and ETM+ scenes of existing sites.
 * **Scenes without a surface temperature product** (`L2SR` instead of `L2SP` in the file name; USGS cannot
   make it for a few scenes) stopped `calc_predictors()` and could not be classified, whatever the sensor. They
   are now used like the others.
