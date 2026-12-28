@@ -129,7 +129,7 @@ static_predictors_ready <- function(predictor_dir) {
 #' @param site_name A character string representing the name of the site.
 #' @param base_landsat_dir A character string representing the base directory for Landsat imagery.
 #' @param data_source A character string representing the data source (default is "rstac").
-#' @return Raster files written to disk.
+#' @return The predictor folder, invisibly; the rasters are written into it.
 #' @examples
 #' \dontrun{
 #' # The full workflow
@@ -155,15 +155,10 @@ static_predictors_ready <- function(predictor_dir) {
 #' # Calculate other geospatial information for the classifier
 #' calc_predictors(image_df, site_name = site, base_landsat_dir = base_landsat_path)
 #' 
-#' # Download pretrained Random forest classifier
-#' download_model(model_names = "LC08",
-#'                model_dir = base_landsat_path)
-#' 
-#' # Run the classification across imagery
+#' # Run the classification across imagery (with the models that come with the package)
 #' lss <- classify_landsat(image_df, 
 #'                         site_name = site, 
-#'                         base_landsat_dir = base_landsat_path, 
-#'                         model_dir = base_landsat_path, 
+#'                         base_landsat_dir = base_landsat_path,
 #'                         workers = n_workers)
 #' 
 #' # Calculate snow variables over the AOI based on the classified imagery
@@ -181,6 +176,7 @@ static_predictors_ready <- function(predictor_dir) {
 #' @export
 #' @import rstac dplyr sf terra lubridate stringr parallel tibble readr
 calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source = "rstac") {
+  tmp_before <- terra::tmpFiles(current = TRUE, orphan = FALSE, old = FALSE, remove = FALSE)
   check_single_sensor(file.path(base_landsat_dir, site_name), "landsat")
   # Create the predictor directory if it does not exist
   predictor_dir <- paste0(base_landsat_dir, "/", site_name, "/predictors")
@@ -236,19 +232,10 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
       rr <- lapply(imagedf3$file, function(x) {
         
         sat_id <- imagedf3 %>% filter(file == x) %>% pull(satid)
-        r1 <- rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", x))
-        
-        if (sat_id %in% c("LC08", "LC09")) {
-          names(r1) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-        } else {
-          rr <- r1[[1]]
-          rr[] <- NA
-          r1 <- c(rr, r1)
-          names(r1) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-        }
+        r1 <- landsat_bands(rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", x)), sat_id)
         
         cmask <- r1[[1]]
-        cmask[] <- unlist(lapply(as.numeric(values(r1[["QA"]])), mask_cloud))
+        cmask[] <- qa_pixel_bit(values(r1[["QA"]], mat = FALSE), 3L)
         
         r1 <- r1[[1:7]]
         r1[cmask == 1] <- NA
@@ -291,20 +278,7 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
       wmo <- which(unique(imagedf2$month) %>% sort() == mo)
       rr <- all[[seq(wmo, nmo * 7, nmo)]]
       
-      for (ilayer in names(rr)) {
-        if (mean(is.na(values(rr[[ilayer]], mat = FALSE))) == 1) {
-          rr[[ilayer]][] <- 0
-        }
-      }
-      
-      if (sum(is.na(values(rr, mat = FALSE))) > 0) {
-        repeat {
-          rr <- focal(rr, 5, "mean", na.policy = "only", na.rm = TRUE)
-          if (sum(is.na(values(rr, mat = FALSE))) == 0) {
-            break
-          }
-        }
-      }
+      rr <- fill_missing(rr)
       
       writeRaster(round(rr), paste0(predictor_dir, "/medianlandsat_", mo, ".tif"),
                   datatype = "INT2U", overwrite = TRUE)
@@ -337,23 +311,14 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
   
   rr <- lapply(imagedf2$file, function(x) {
     sat_id <- imagedf2 %>% filter(file == x) %>% pull(satid)
-    r <- rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", x))
-    
-    if (sat_id %in% c("LC08", "LC09")) {
-      names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-    } else {
-      rr <- r[[1]]
-      rr[] <- NA
-      r <- c(rr, r)
-      names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-    }
+    r <- landsat_bands(rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", x)), sat_id)
     r[r[["QA"]] == 0] <- NA
     r[[1:7]] <- r[[1:7]] * 2.75e-05 - 0.2
     
-    cmask <- r[[1]]
-    cmask[] <- unlist(lapply(as.numeric(values(r[["QA"]])), mask_cloud))
+    # (clouds are not masked here: the models were trained with indices made like this from the five clearest
+    # scenes of each month)
     smask <- r[[1]]
-    smask[] <- unlist(lapply(as.numeric(values(r[["QA"]])), mask_snow))
+    smask[] <- qa_pixel_bit(values(r[["QA"]], mat = FALSE), 5L)
     
     ndvi <- (r[["B5"]] - r[["B4"]]) / (r[["B5"]] + r[["B4"]])
     ndvi[smask == 1] <- NA
@@ -388,14 +353,7 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
   ndvi <- sprc(ndvi)
   ndvi <- terra::mosaic(ndvi, fun = "mean")
   
-  if (sum(is.na(values(ndvi, mat = FALSE))) > 0) {
-    repeat {
-      ndvi <- focal(ndvi, 5, "mean", na.policy = "only", na.rm = TRUE)
-      if (sum(is.na(values(ndvi, mat = FALSE))) == 0) {
-        break
-      }
-    }
-  }
+  ndvi <- fill_missing(ndvi)
   
   kbri <- lapply(rr, function(x) {
     x <- x[["kbri"]]
@@ -405,14 +363,7 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
   })
   kbri <- sprc(kbri)
   kbri <- terra::mosaic(kbri, fun = "mean")
-  if (sum(is.na(values(kbri, mat = FALSE))) > 0) {
-    repeat {
-      kbri <- focal(kbri, 5, "mean", na.policy = "only", na.rm = TRUE)
-      if (sum(is.na(values(kbri, mat = FALSE))) == 0) {
-        break
-      }
-    }
-  }
+  kbri <- fill_missing(kbri)
   
   ndsi <- lapply(rr, function(x) {
     x <- x[["ndsi"]]
@@ -422,14 +373,7 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
   })
   ndsi <- sprc(ndsi)
   ndsi <- terra::mosaic(ndsi, fun = "mean")
-  if (sum(is.na(values(ndsi, mat = FALSE))) > 0) {
-    repeat {
-      ndsi <- focal(ndsi, 5, "mean", na.policy = "only", na.rm = TRUE)
-      if (sum(is.na(values(ndsi, mat = FALSE))) == 0) {
-        break
-      }
-    }
-  }
+  ndsi <- fill_missing(ndsi)
   
   swm <- lapply(rr, function(x) {
     x <- x[["swm"]]
@@ -439,14 +383,7 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
   })
   swm <- sprc(swm)
   swm <- terra::mosaic(swm, fun = "mean")
-  if (sum(is.na(values(swm, mat = FALSE))) > 0) {
-    repeat {
-      swm <- focal(swm, 5, "mean", na.policy = "only", na.rm = TRUE)
-      if (sum(is.na(values(swm, mat = FALSE))) == 0) {
-        break
-      }
-    }
-  }
+  swm <- fill_missing(swm)
   
   bitm <- lapply(rr, function(x) {
     x <- x[["bitm"]]
@@ -454,14 +391,7 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
   })
   bitm <- sprc(bitm)
   bitm <- terra::mosaic(bitm, fun = "median")
-  if (sum(is.na(values(bitm, mat = FALSE))) > 0) {
-    repeat {
-      bitm <- focal(bitm, 5, "mean", na.policy = "only", na.rm = TRUE)
-      if (sum(is.na(values(bitm, mat = FALSE))) == 0) {
-        break
-      }
-    }
-  }
+  bitm <- fill_missing(bitm)
   
   r1 <- c(ndvi, ndsi, kbri, swm, bitm)
   names(r1) <- c("ndvi", "ndsi", "kbri", "swm", "bitm")
@@ -469,7 +399,9 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
   writeRaster(round(r1, 4), paste0(predictor_dir, "/medianindices.tif"),
               overwrite = TRUE)
   
-  unlink(list.files(tempdir(), full.names = TRUE))
+  # only the temporary raster files made here (the session's other files in tempdir() are the user's)
+  unlink(setdiff(terra::tmpFiles(current = TRUE, orphan = FALSE, old = FALSE, remove = FALSE), tmp_before))
+  invisible(predictor_dir)
 }
 
 
@@ -497,16 +429,25 @@ make_vsicurl_url_esa <- function(base_url) {
   )
 }
 
-# Internal Functions to extract pixel information from the Landsat Quality Assesment (QA) layer
-mask_fill <- function(x) {as.numeric(intToBits(x)[1])}
-mask_dilcloud <- function(x) {as.numeric(intToBits(x)[2])}
-mask_cirrus <- function(x) {as.numeric(intToBits(x)[3])}
-mask_cloud <- function(x) {as.numeric(intToBits(x)[4])}
-mask_cshadow <- function(x) {as.numeric(intToBits(x)[5])}
-mask_snow <- function(x) {as.numeric(intToBits(x)[6])}
-mask_clear <- function(x) {as.numeric(intToBits(x)[7])}
-mask_water <- function(x) {as.numeric(intToBits(x)[8])}
-conf_cloud <- function(x) {as.numeric(paste(as.numeric(intToBits(x)[9:10]), collapse = ""))}
-conf_cshadow <- function(x) {as.numeric(paste(as.numeric(intToBits(x)[11:12]), collapse = ""))}
-conf_snow <- function(x) {as.numeric(paste(as.numeric(intToBits(x)[13:14]), collapse = ""))}
-conf_cirrus <- function(x) {as.numeric(paste(as.numeric(intToBits(x)[15:16]), collapse = ""))}
+# Internal: one flag (bit, counted from 0) of Landsat Collection 2 QA_PIXEL values as 0 / 1; 0 where there is
+# no value. Bits: 0 fill, 1 dilated cloud, 2 cirrus, 3 cloud, 4 cloud shadow, 5 snow, 6 clear, 7 water
+qa_pixel_bit <- function(q, bit) {
+  b <- bitwAnd(bitwShiftR(as.integer(q), bit), 1L)
+  b[is.na(b)] <- 0L
+  b
+}
+
+# Internal: fill the missing cells of every layer from their surroundings (mean of a 5 x 5 window, repeated
+# until nothing is missing). A layer without any value gets 0: there is nothing to spread (e.g. the snow-free
+# indices of a site under permanent snow), and repeating would never end.
+fill_missing <- function(r) {
+  n <- terra::ncell(r)
+  repeat {
+    na <- terra::global(r, "isNA")[, 1]
+    for (i in which(na == n)) r[[i]] <- terra::init(r[[i]], 0)
+    if (!any(na > 0 & na < n)) return(r)
+    nm <- names(r)
+    r <- terra::focal(r, 5, "mean", na.policy = "only", na.rm = TRUE)
+    names(r) <- nm
+  }
+}

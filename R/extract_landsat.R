@@ -69,7 +69,7 @@
 #' of `lss_final.csv`), or NULL if there are none. Scenes that could not be downloaded in this run
 #' are in `attr(result, "failed")`.
 #' @export
-#' @import rstac dplyr sf terra lubridate stringr parallel tibble readr ggplot2 future future.apply lwgeom
+#' @import rstac dplyr sf terra lubridate stringr parallel tibble readr future future.apply
 extract_landsat <- function(aoi,
                             site_name,
                             aoi_size = 2,
@@ -837,14 +837,54 @@ mosaic_rows <- function(files, image_dir) {
   out <- tryCatch({
     out_file <- file.path(image_dir, files[1])
     tmp_file <- paste0(out_file, ".part")
-    terra::mosaic(terra::sprc(lapply(file.path(image_dir, files), terra::rast)), fun = "mean",
-                  filename = tmp_file, overwrite = TRUE,
-                  wopt = list(filetype = "GTiff", datatype = "INT2U", NAflag = 0))
+    mosaic_landsat(file.path(image_dir, files), tmp_file)
     if (!file.rename(tmp_file, out_file)) stop("could not replace ", out_file)
     unlink(file.path(image_dir, files[-1]))
     TRUE
   }, error = function(e) conditionMessage(e))
   out
+}
+
+# Internal: one image from the WRS rows (files on the same grid) of an acquisition. Reflectances and
+# temperatures are averaged where the rows overlap; the QA layers are bit fields, whose averages are
+# meaningless (the average of "clear", 21824, and of the fill value, 1, reads as snow and water), so they
+# are taken from the first row that has data in the pixel. The fill value 1 of QA_PIXEL is a valid number
+# for terra, so it is set to NA before the mosaicking and written back where no row has data.
+mosaic_landsat <- function(files, filename) {
+  rs <- lapply(files, terra::rast)
+  nm <- names(rs[[1]])
+  is_qa <- grepl("^qa_", nm, ignore.case = TRUE)
+  lyr <- vector("list", 0)
+  if (any(!is_qa)) {
+    lyr$refl <- terra::mosaic(terra::sprc(lapply(rs, function(r) r[[which(!is_qa)]])), fun = "mean")
+  }
+  for (i in which(is_qa)) {
+    px <- grepl("pixel", nm[i], ignore.case = TRUE)
+    q <- lapply(rs, function(r) if (px) terra::subst(r[[i]], 1, NA) else r[[i]])
+    m <- terra::mosaic(terra::sprc(q), fun = "first")
+    lyr[[nm[i]]] <- if (px) terra::subst(m, NA, 1) else m
+  }
+  out <- terra::rast(unname(lyr))
+  out <- out[[order(c(which(!is_qa), which(is_qa)))]]
+  names(out) <- nm
+  terra::writeRaster(out, filename, overwrite = TRUE, filetype = "GTiff", datatype = "INT2U", NAflag = 0)
+  invisible(filename)
+}
+
+# Internal: QA_PIXEL values that Landsat Collection 2 never holds: a flag that disagrees with its confidence
+# (cloud, cloud shadow, snow, cirrus: the flag is set exactly where the confidence is high), a reserved
+# confidence (medium shadow, snow or cirrus), no cloud confidence, or the fill bit together with others.
+# They arise when the QA values of two WRS rows are averaged (snowman up to 0.2.0).
+qa_pixel_invalid <- function(q) {
+  q <- as.integer(q)
+  bit <- function(i) bitwAnd(q, bitwShiftL(1L, i)) > 0
+  conf <- function(i) bitwAnd(bitwShiftR(q, i), 3L)
+  cloud <- conf(8); shadow <- conf(10); snow <- conf(12); cirrus <- conf(14)
+  # (the USGS tables list Landsat 8 / 9 "medium-confidence cloud with shadow", 24088, with the cloud flag set)
+  flag <- bit(3) & !(cloud == 2L & bit(4))
+  bad <- bit(0) | cloud == 0L | shadow %in% c(0L, 2L) | snow %in% c(0L, 2L) | cirrus == 2L |
+    flag != (cloud == 3L) | bit(4) != (shadow == 3L) | bit(5) != (snow == 3L) | bit(2) != (cirrus == 3L)
+  !is.na(q) & q != 1L & bad
 }
 
 # Internal: scene of Landsat image files (one WRS row of an acquisition): <sat>_<pathrow>_<date>

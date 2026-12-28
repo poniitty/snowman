@@ -1,4 +1,43 @@
-# snowman (development version)
+# snowman 0.2.1 (2026-12-24)
+
+## Landsat fixes that change results: repair or classify existing sites again
+
+* **Quality flags of mosaicked WRS rows.** Where a site lies in two rows of a path, `QA_PIXEL` and
+  `QA_RADSAT` were averaged like the reflectances, although they are bit fields. Where the rows' flags
+  differed, and wherever only one of the rows had data ("clear" averaged with the fill value 1 reads as
+  snow and water), the flags were meaningless: at Kilpisjarvi 84 % of the Landsat 8 scenes of the path
+  with two rows, on average 14 % of their pixels. The flags now come from the first row that has
+  data. ruska reads the flags; snowman's median images and classifier use them too. The new function
+  `repair_landsat_qa()` finds the affected images of an existing site and downloads them again.
+* **Pixels without surface temperature** had no class in any TM and ETM+ scene. The models of these sensors
+  use the temperature, although it was never meant to be a predictor: the differences from the monthly median
+  image are paired one band off in their training data, so that `mr_diff_B7` is the median B7 minus the
+  temperature (see "Landsat classification" below). The temperature is missing in fixed blocks of pixels where
+  its emissivity source has gaps (8 % of the pixels at Kilpisjarvi, 11 % at Kilimanjaro). Until the models are
+  retrained with matching bands, which need no temperature, the gaps are filled from the surroundings (in
+  scenes where the real temperature was hidden, 99.9 % of the pixels got the same class). An image without
+  any temperature gets 0, the value of a missing temperature in the training data (same class in 98-99 %).
+  `classify_landsat()` sees from a model which pairs it was trained with, so retrained models only have to
+  be put in place. Run `classify_landsat(force = TRUE)` for the TM and ETM+ scenes of existing sites.
+* **Scenes without a surface temperature product** (`L2SR` instead of `L2SP` in the file name; USGS cannot
+  make it for a few scenes) stopped `calc_predictors()` and could not be classified, whatever the sensor. They
+  are now used like the others.
+* **Sun azimuth of the hillshade predictor** was mirrored (morning sun in the west) at sites where the
+  overpass falls on the previous UTC day (east of about 150 degrees E: New Zealand, eastern
+  Australia, Kamchatka). The sun position is now calculated in snowman.
+
+## Other changes
+
+* `search_image_df()` keeps the scene table of `extract_landsat()` and adds images that are missing from
+  it. Before, a different number of rows and images made it write the table again from the file names,
+  which lost the sun elevation, the geolocation status and the scenes whose images had been deleted.
+* `calc_predictors()` no longer empties the session's temporary folder (which also deleted the user's own
+  files there), reads the quality flags about 100 times faster (minutes per site), and no longer runs
+  forever at sites under permanent snow or ice.
+* Fewer packages to install: ggplot2, lwgeom, purrr, solartime, tidyr and zoo are no longer needed, and
+  randomForestSRC only for random-forest models of your own (the bundled models are LightGBM).
+* Unit tests (`tests/testthat`): mosaics and quality flags, scene table, gap filling, sun position,
+  snow curve, and a classification of a synthetic scene.
 
 * `OUTPUTS.md`: the files of a site, their layers and columns, units and interpretation.
 * `calc_snow_variables()`: 31 December of a leap year counts as day 365 (it stopped with "subscript

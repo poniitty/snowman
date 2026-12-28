@@ -687,12 +687,9 @@ s2_hillshade <- function(file, predictor_dir, tmpl, esaw) {
   p <- strsplit(gsub("GMT.tif$", "", basename(file)), "_")[[1]]
   time <- lubridate::ymd_hms(paste(p[4], p[6]))
   cen <- sf::st_coordinates(sf::st_transform(sf::st_centroid(sf::st_as_sfc(sf::st_bbox(tmpl))), 4326))
-  sa <- solartime::computeSunPositionDoyHour(doy = lubridate::yday(time),
-                                             hour = lubridate::hour(time) + lubridate::minute(time) / 60,
-                                             latDeg = cen[1, "Y"], longDeg = cen[1, "X"], timeZone = 0L)
+  sun <- sun_position(time, lon = cen[1, "X"], lat = cen[1, "Y"])
   hill <- terra::shade(terra::terrain(dem, "slope", unit = "radians"),
-                       terra::terrain(dem, "aspect", unit = "radians"),
-                       sa[3] * (180 / pi), sa[4] * (180 / pi))
+                       terra::terrain(dem, "aspect", unit = "radians"), sun$elev, sun$az)
   hill <- terra::project(hill, tmpl, method = "bilinear")
   hill[esaw > 0.2] <- stats::median(terra::values(hill, mat = FALSE), na.rm = TRUE)
   hill <- s2_fill_na(hill, complete = TRUE)
@@ -814,9 +811,7 @@ classify_sentinel2 <- function(image_df, site_name, base_sentinel2_dir, model_fi
       start_parallel_plan(workers)
       res <- tryCatch(
         future.apply::future_lapply(todo, run_one, paral = TRUE,
-                                    future.packages = c("dplyr", "sf", "terra", "lubridate",
-                                                        "solartime", "randomForestSRC",
-                                                        if (mod$type == "lightgbm") "lightgbm"),
+                                    future.packages = c("dplyr", "sf", "terra", "lubridate", model_packages(mod)),
                                     future.seed = TRUE, future.scheduling = 2),
         error = function(e) e)
       if (!inherits(res, "error")) { lss <- c(lss, res); break }
@@ -972,6 +967,12 @@ s2_model_check <- function(mod) {
   stop("Unknown model object: use s2_model()")
 }
 
+# Internal: the packages that parallel workers need for the given models (NULL: no such model)
+model_packages <- function(...) {
+  types <- vapply(Filter(Negate(is.null), list(...)), function(m) m$type, character(1))
+  unique(unname(c(lightgbm = "lightgbm", rfsrc = "randomForestSRC")[types]))
+}
+
 # Internal: LightGBM booster from its text (once per process); threads for prediction
 s2_model_load <- function(mod, threads = NULL) {
   mod <- s2_model_check(mod)
@@ -1007,6 +1008,8 @@ s2_model_matrix <- function(d, vars) {
 s2_predict_probs <- function(model, d) {
   model <- s2_model_load(model, threads = model$threads)
   if (model$type == "rfsrc") {
+    if (!requireNamespace("randomForestSRC", quietly = TRUE))
+      stop("This model is a random forest: install the package randomForestSRC to use it", call. = FALSE)
     p <- predict(model$model, as.data.frame(d)[, model$vars, drop = FALSE], importance = "none",
                  na.action = "na.omit")
     pr <- as.matrix(p$predicted)

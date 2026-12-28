@@ -20,7 +20,9 @@ locate_landsat(
   max_refs = 30,
   redownload = TRUE,
   workers = 1,
-  force = FALSE
+  force = FALSE,
+  group_days = 5,
+  group_size = 8
 )
 }
 \arguments{
@@ -34,7 +36,8 @@ locate_landsat(
 
 \item{local_px}{Offsets up to this many pixels count as in place.}
 
-\item{z_min, z_agree, z_strong, z_control}{Standardised peak heights (see Decisions).}
+\item{z_min, z_agree, z_strong, z_control}{Standardised peak heights (see Decisions): the height above the
+median of the correlation surface in units of 1.5 robust standard deviations.}
 
 \item{min_clear}{Smallest clear share (QA band) of a scene without a match (see Decisions).}
 
@@ -46,6 +49,10 @@ recorded.}
 \item{workers}{Parallel R processes.}
 
 \item{force}{Check scenes again that have a status.}
+
+\item{group_days, group_size}{Scenes are checked in groups of up to \code{group_size} scenes within the same
+\code{group_days} days of the year, which share their references and control (read and prepared once
+per group; the references are the ones nearest to the group's middle day).}
 }
 \value{
 The scene table with the geolocation columns, invisibly.

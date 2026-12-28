@@ -101,15 +101,10 @@
 #' # Calculate other geospatial information for the classifier
 #' calc_predictors(image_df, site_name = site, base_landsat_dir = base_landsat_path)
 #' 
-#' # Download pretrained Random forest classifier
-#' download_model(model_names = "LC08",
-#'                model_dir = base_landsat_path)
-#' 
-#' # Run the classification across imagery
+#' # Run the classification across imagery (with the models that come with the package)
 #' lss <- classify_landsat(image_df, 
 #'                         site_name = site, 
-#'                         base_landsat_dir = base_landsat_path, 
-#'                         model_dir = base_landsat_path, 
+#'                         base_landsat_dir = base_landsat_path,
 #'                         workers = n_workers)
 #' 
 #' # Calculate snow variables over the AOI based on the classified imagery
@@ -125,7 +120,7 @@
 #' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 #' }
 #' @export
-#' @import dplyr sf terra lubridate stringr parallel tibble mgcv purrr tidyr zoo
+#' @import dplyr sf terra lubridate stringr parallel tibble mgcv
 calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers = 1,
                                 chunk_cells = NULL, sensor = NULL, method = c("fast", "gam"),
                                 missing_months = c("low_sun", "all", "none"),

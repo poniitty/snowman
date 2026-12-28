@@ -12,7 +12,7 @@ extract_sentinel2(
   end_date = "2024-12-01",
   months = 1:12,
   sats = c("S2A", "S2B", "S2C"),
-  minclouds = 50,
+  minclouds = NULL,
   base_sentinel2_dir,
   workers = 1,
   data_source = "rstac",
@@ -24,10 +24,11 @@ extract_sentinel2(
   http_retry_delay = 5,
   groups = NULL,
   max_per_month = NULL,
-  min_clear = 0.1,
+  min_clear = 0.05,
   bands = "model",
   model_file = NULL,
   process_workers = NULL,
+  screen_workers = NULL,
   temp_dir = NULL
 )
 }
@@ -47,10 +48,10 @@ extract_sentinel2(
 \item{sats}{A character vector of satellites (default all, c("S2A", "S2B", "S2C"); Sentinel-2C replaced
 Sentinel-2A in routine operations in 2025).}
 
-\item{minclouds}{Maximum catalogue cloud cover (\%) of a scene (default 50). It is judged per
-acquisition (one satellite pass): when one of the tiles of an acquisition passes, all its tiles
-needed to cover the AOI are downloaded, so that an AOI on a tile border is not left half empty. The
-cloudiness of the AOI itself is then checked from the downloaded image (\code{min_clear}).}
+\item{minclouds}{Optional maximum catalogue cloud cover (\%) of the whole tile (default NULL: not
+used). The catalogue value describes the whole 110 km tile, not the AOI, so the SCL screening
+(\code{min_clear}) is the better filter; \code{minclouds} only makes the screening faster by skipping scenes
+beforehand. It is judged per acquisition: when one of its tiles passes, all of them are kept.}
 
 \item{base_sentinel2_dir}{A character string representing the base directory for Sentinel-2 imagery.}
 
@@ -71,25 +72,32 @@ workers than cores helps (e.g. twice the cores).}
 delay in seconds (GDAL_HTTP_MAX_RETRY, GDAL_HTTP_RETRY_DELAY).}
 
 \item{groups}{Optional character vector of scene groups \code{"<sat>_<tile>_<yyyymmdd>"} (e.g.
-\code{"S2A_T33WXR_20170903"}): only these scenes are downloaded (still subject to \code{minclouds}, so use
-\code{minclouds = 101} to get them regardless of cloud cover). The search period is then the range of
+\code{"S2A_T33WXR_20170903"}): only these scenes are downloaded (not screened for clear sky; subject to
+\code{minclouds} if given). The search period is then the range of
 their dates. Used e.g. to download the scenes of labelled training data.}
 
 \item{max_per_month}{Optional maximum number of scenes per calendar month (over all years of the
-period). Scenes covering at least 95\\% of the AOI are preferred, then those with the lowest
+period). Scenes covering at least 95\% of the AOI are preferred, then those with the lowest
 catalogue cloud cover. Scenes already known for the site count towards the maximum, so a re-run
 does not add more. Used to limit the data volume, e.g. for the monthly median images of
 \code{\link[=calc_predictors_s2]{calc_predictors_s2()}}. NULL (default) = no limit.}
 
-\item{min_clear}{Images whose clear proportion (no fill, no cloud) is below this are deleted and
-recorded as rejected (default 0.1). With 0, only images without any data are rejected
-(e.g. to keep cloudy scenes of training data).}
+\item{min_clear}{Minimum clear proportion of the AOI (default 0.05). Before anything else is
+downloaded, the SCL band of every tile of every acquisition (one satellite pass) is read for the AOI
+only (20 m). Clear = data that is not cloud, cloud shadow or cirrus (SCL 3, 8, 9, 10). An acquisition
+with less than \code{min_clear} of the AOI clear in the mosaic of its tiles is skipped and recorded in
+\code{s2s_rejected.csv}, so it is not checked again on a re-run. From the same SCL data, the tiles needed
+to cover the AOI are chosen (each needed tile adds at least 0.1 \% of the AOI with data), and all of
+them are downloaded. With \code{max_per_month}, acquisitions are ranked by this clear proportion. The
+downloaded images are checked once more with the same measure. With 0, only images without any
+data are rejected (e.g. to keep cloudy scenes of training data); NULL: no screening (check after the
+download only, at 0.1).}
 
 \item{bands}{Which bands to download:
 \itemize{
 \item \code{"model"} (default): only the bands the classifier needs (see \code{\link[=s2_model_requirements]{s2_model_requirements()}}): those
 of its predictors and those snowman always needs (B02, B03, B04, B08, B11, SCL). With the current
-model: B02, B03, B04, B06, B08, B11, B12 and SCL, about a third less data to download and 40\\% less
+model: B02, B03, B04, B06, B08, B11, B12 and SCL, about a third less data to download and 40\% less
 disk space than all bands. If no model is found, all bands are downloaded.
 \item \code{"all"}: all 12 reflectance bands and SCL (e.g. to gather training data for a new model).
 \item a character vector of bands, e.g. \code{c("B02", "B08")}: these, plus the bands snowman always
@@ -105,6 +113,10 @@ included in snowman (\code{\link[=snowman_model_file]{snowman_model_file()}}).}
 \item{process_workers}{Number of workers for checking, mosaicking and the coverages after the
 download, which are CPU- and memory-bound. NULL (default): \code{workers}, but at most the cores
 available to the R session (\code{parallelly::availableCores()}, which respects Slurm allocations).}
+
+\item{screen_workers}{Number of parallel workers for the clear-sky screening (SCL read at 20 m).
+NULL (default): the download workers (\code{workers}). Other values start a separate set of workers,
+which takes several seconds per worker.}
 
 \item{temp_dir}{Directory for terra's temporary files. NULL (default): \code{temp_terra} in
 \code{base_sentinel2_dir}. On HPC systems the node-local disk (e.g. \code{Sys.getenv("TMPDIR")}) is faster

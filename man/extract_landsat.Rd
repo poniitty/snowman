@@ -12,7 +12,8 @@ extract_landsat(
   end_date = "2024-12-01",
   months = 1:12,
   sats = "LC08",
-  minclouds = 50,
+  minclouds = NULL,
+  min_clear = 0.05,
   base_landsat_dir,
   workers = 1,
   data_source = "rstac",
@@ -23,6 +24,8 @@ extract_landsat(
   http_retries = 10,
   http_retry_delay = 5,
   process_workers = NULL,
+  screen_res = 120,
+  screen_workers = NULL,
   temp_dir = NULL
 )
 }
@@ -41,10 +44,19 @@ extract_landsat(
 
 \item{sats}{A character string representing the satellite to use (default is Landsat-8 only, so "LC08").}
 
-\item{minclouds}{Maximum catalogue cloud cover (\%) of a scene (default 50). It is judged per
-acquisition (one satellite pass): when one of the WRS rows of an acquisition passes, all its WRS rows
-needed to cover the AOI are downloaded, so that an AOI on a tile border is not left half empty. The
-cloudiness of the AOI itself is then checked from the downloaded image (less than 10\% clear: rejected).}
+\item{minclouds}{Optional maximum catalogue cloud cover (\%) of the whole scene (default NULL: not
+used). The catalogue value describes the whole 185 km scene, not the AOI, so the QA screening
+(\code{min_clear}) is the better filter; \code{minclouds} only makes the screening faster by skipping scenes
+beforehand. It is judged per acquisition: when one of its WRS rows passes, all of them are kept.}
+
+\item{min_clear}{Minimum clear proportion of the AOI (default 0.05). Before anything else is
+downloaded, the QA band (QA_PIXEL) of every WRS row of every acquisition (one satellite pass) is read
+for the AOI only. Clear = data that is not high-confidence cloud (land, water or snow). An acquisition
+with less than \code{min_clear} of the AOI clear in the mosaic of its rows is skipped and recorded in
+\code{lss_rejected.csv}, so it is not checked again on a re-run. From the same QA data, the WRS rows
+needed to cover the AOI are chosen (each needed row adds at least 0.1 \% of the AOI with data), and
+all of them are downloaded. The downloaded images are checked once more with the same measure.
+NULL: no screening (all acquisitions are downloaded and checked after the download, at 0.1).}
 
 \item{base_landsat_dir}{A character string representing the base directory for Landsat imagery.}
 
@@ -67,6 +79,16 @@ delay in seconds (GDAL_HTTP_MAX_RETRY, GDAL_HTTP_RETRY_DELAY).}
 \item{process_workers}{Number of workers for checking the images and the coverages after the
 download, which are CPU- and memory-bound. NULL (default): \code{workers}, but at most the cores
 available to the R session (\code{parallelly::availableCores()}, which respects Slurm allocations).}
+
+\item{screen_res}{Resolution (m) at which the QA band is read for the clear-sky screening (default
+120): the internal overview of the cloud-optimised GeoTIFF nearest to it is read, one or two
+blocks per file instead of all full-resolution blocks of the AOI. The values are checked for bit
+patterns that only averaged overviews give; such acquisitions are read again at full resolution.
+NULL or 30: full resolution.}
+
+\item{screen_workers}{Number of parallel workers for the screening. NULL (default): the download
+workers (\code{workers}). Other values start a separate set of workers, which takes several seconds
+per worker; on Roihu 48 workers were slower than 16.}
 
 \item{temp_dir}{Directory for terra's temporary files. NULL (default): \code{temp_terra} in
 \code{base_landsat_dir}. On HPC systems the node-local disk (e.g. \code{Sys.getenv("TMPDIR")}) is faster
@@ -94,8 +116,9 @@ The function can be re-run to update a site (e.g. with a later \code{end_date}):
 downloads only scenes that are not yet known. Known scenes are images on disk,
 scenes listed in \code{imagery/lss_final.csv} (also if their images have since been
 deleted, e.g. after classification) and scenes rejected earlier as too cloudy
-(\code{imagery/lss_rejected.csv}). Only the newly downloaded images are checked and
-added to \code{lss_final.csv}.
+(\code{imagery/lss_rejected.csv}, which also lists the acquisitions skipped by the clear-sky screening,
+see \code{min_clear}; delete it, or use \code{force}, to check them again, e.g. with another \code{min_clear}).
+Only the newly downloaded images are checked and added to \code{lss_final.csv}.
 Images of earlier runs that cover only part of the AOI (a tile or WRS row of their acquisition was
 not downloaded) are completed on a re-run: the missing parts are downloaded and mosaicked with
 them, and their old classifications are deleted so that they are classified again.

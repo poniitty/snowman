@@ -57,7 +57,8 @@
 #' @param sensors Sensors whose scenes are checked (file name prefixes).
 #' @param max_shift_frac Largest shift searched, as a fraction of the area's width.
 #' @param local_px Offsets up to this many pixels count as in place.
-#' @param z_min,z_agree,z_strong,z_control Standardised peak heights (see Decisions).
+#' @param z_min,z_agree,z_strong,z_control Standardised peak heights (see Decisions): the height above the
+#'   median of the correlation surface in units of 1.5 robust standard deviations.
 #' @param min_clear Smallest clear share (QA band) of a scene without a match (see Decisions).
 #' @param ref_days,max_refs Fingerprint references (see References).
 #' @param redownload Download relocated scenes again at their offset. With `FALSE` the offsets are only
@@ -178,11 +179,16 @@ locate_landsat <- function(image_df = NULL, site_name, base_landsat_dir, sensors
   invisible(full)
 }
 
-# Internal: sun elevation and azimuth (degrees) at the acquisition time of Landsat files (NOAA solar
-# position; <sat>_<corr>_<pathrow>_<date>_<proc>_<coll>_<tier>_<hhmmss>GMT.tif)
+# Internal: sun elevation and azimuth (degrees) at the acquisition time of Landsat files
 landsat_sun <- function(files, lon, lat) {
   p <- strsplit(basename(files), "_")
   t <- as.POSIXct(vapply(p, function(z) paste(z[4], sub("GMT.tif$", "", z[8])), ""), format = "%Y%m%d %H%M%S", tz = "UTC")
+  sun_position(t, lon, lat)
+}
+
+# Internal: sun elevation and azimuth (degrees, clockwise from north) at times t (POSIXct) and a place (NOAA
+# solar equations, without refraction)
+sun_position <- function(t, lon, lat) {
   rad <- pi / 180
   jd <- as.numeric(t) / 86400 + 2440587.5; T <- (jd - 2451545) / 36525
   L0 <- (280.46646 + T * (36000.76983 + T * 0.0003032)) %% 360
@@ -338,6 +344,8 @@ locate_group <- function(job, dem_file, esaw_file, max_lag, local_px, z_min, z_a
       }
       for (k in names(out)) {
         R <- out[[k]]$R
+        # (1.4826 on top of mad(), which holds it already: one unit is about 1.5 robust SDs; z_min and the
+        # other thresholds were set on this scale)
         out[[k]]$Z <- if (all(is.na(R))) NULL else
           (R - stats::median(R, na.rm = TRUE)) / max(1.4826 * stats::mad(R, na.rm = TRUE), 1e-3)
       }
@@ -459,8 +467,7 @@ relocate_scene <- function(file, dx, dy, img_dir, tmpl) {
   parts <- file.path(tmp_dir, vapply(res[ok], `[[`, "", "file"))
   new <- if (length(parts) == 1) parts else {
     f <- file.path(tmp_dir, "mosaic.tif")
-    terra::mosaic(terra::sprc(lapply(parts, terra::rast)), fun = "mean", filename = f, overwrite = TRUE,
-                  wopt = list(datatype = "INT2U", NAflag = 0))
+    mosaic_landsat(parts, f)
     f
   }
   chk <- terra::rast(new)

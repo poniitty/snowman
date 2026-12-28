@@ -77,6 +77,8 @@ The function can be re-run at any time, for example with a later `end_date`: it 
 image_df <- search_image_df(site_name = site, base_landsat_dir = base_landsat_path)
 ```
 
+Sites downloaded with version 0.2.0 or earlier that lie in two WRS rows of a path have averaged (meaningless) quality flags where the rows meet. `repair_landsat_qa(site, base_landsat_path)` finds the affected images and downloads them again; classify them again afterwards.
+
 ### 2. Static layers, geolocation, predictors
 
 ```r
