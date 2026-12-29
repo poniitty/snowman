@@ -788,6 +788,7 @@ process_feature <- function(ft, area_landsat_dir, aoi, exte, reso,
     if (!inherits(e, "try-error")) return(out("SUCCESS", iii))
     err <- trimws(as.character(e))
     unlink(tmp_file)
+    if (grepl("extents do not overlap", err)) return(out("ERROR", iii, err))    # trying again does not help
     if (iii < max_retries) Sys.sleep(min(300, 5 * 2^(iii - 1)) * stats::runif(1, 0.75, 1.25))
   }
   out("ERROR", max_retries, err)
