@@ -753,6 +753,7 @@ classify_sentinel2 <- function(image_df, site_name, base_sentinel2_dir, model_fi
     return(NULL)
   }
   mod <- s2_model_check(readRDS(model_file))
+  record_classifier_models(class_dir, c(S2 = model_file), nrow(image_df), force)
   # images downloaded without bands the model needs (e.g. with an earlier model)
   need_b <- s2_band_key[vapply(s2_band_key, function(b) any(grepl(paste0("(^|_)", b, "(_|$)"), mod$vars)), logical(1))]
   fb <- s2_file_bands(image_df$file, image_dir)
@@ -1061,19 +1062,6 @@ release_core_binding <- function() {
 # Internal: a new plan with `workers` workers (multisession in RStudio and on Windows, multicore
 # elsewhere)
 start_parallel_plan <- function(workers) {
-  is_rstudio_env <- !parallelly::supportsMulticore() && Sys.info()["sysname"] %in% c("Linux", "Darwin")
-  if (Sys.info()["sysname"] == "Windows" || is_rstudio_env) {
-    future::plan(future::multisession, workers = workers)
-  } else {
-    future::plan(future::multicore, workers = workers)
-  }
-  invisible(NULL)
-}
-
-# Internal: parallel plan as in classify_landsat() (multisession in RStudio and on Windows,
-# multicore elsewhere; an existing plan with workers is reused)
-set_parallel_plan <- function(workers) {
-  if (future::nbrOfWorkers() > 1) return(invisible(NULL))
   is_rstudio_env <- !parallelly::supportsMulticore() && Sys.info()["sysname"] %in% c("Linux", "Darwin")
   if (Sys.info()["sysname"] == "Windows" || is_rstudio_env) {
     future::plan(future::multisession, workers = workers)

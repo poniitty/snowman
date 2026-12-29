@@ -98,6 +98,12 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
   } else {
     mod8 <- NULL
   }
+  # which models classify these images: a line per model in classifications/classifier_models.csv
+  used <- c(TM05 = !is.null(mod5), LE07 = !is.null(mod7), LC08 = !is.null(mod8))
+  n_img <- c(TM05 = sum(image_df$satid %in% c("LT05", "LT04")), LE07 = sum(image_df$satid %in% "LE07"),
+             LC08 = sum(image_df$satid %in% c("LC08", "LC09")))
+  record_classifier_models(class_landsat_dir, vapply(names(used)[used], snowman_model_file, "", model_dir = model_dir),
+                           n_img[used], force)
   
   if(nrow(image_df) <= 10){
     message(paste0("Only ", nrow(image_df), " images to classify. Forced to sequential job!"))
@@ -522,4 +528,26 @@ landsat_pairs <- function(nms) {
 getmode <- function(v) {
   uniqv <- unique(v)
   uniqv[which.max(tabulate(match(v, uniqv)))]
+}
+
+# Internal: keeps a record of which classifier models classified the images of a site: one line per run and
+# model in classifications/classifier_models.csv (time, snowman version, sensor, model file, its MD5 checksum
+# and date, number of images, whether existing classifications were redone). The classifications of a site
+# are made over months of runs and are the input of kinos and ruska; without this record nothing in the site
+# folder says which model made them. files: named vector (sensor = path of the model file); never an error.
+record_classifier_models <- function(class_dir, files, n_images, force = FALSE) {
+  tryCatch(suppressWarnings({
+    if (!length(files)) return(invisible(NULL))
+    rec <- data.frame(time = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
+                      snowman_version = as.character(utils::packageVersion("snowman")),
+                      sensor = names(files), model_file = basename(files),
+                      model_md5 = unname(tools::md5sum(files)),
+                      model_date = format(file.mtime(files), "%Y-%m-%d"),
+                      images = as.integer(n_images), redone = isTRUE(force), stringsAsFactors = FALSE)
+    f <- file.path(class_dir, "classifier_models.csv")
+    new <- !file.exists(f)
+    utils::write.table(rec, f, sep = ",", row.names = FALSE, col.names = new, append = !new, qmethod = "double")
+  }), error = function(e) warning("The record of the classifier models could not be written: ", conditionMessage(e),
+                                 call. = FALSE))
+  invisible(NULL)
 }

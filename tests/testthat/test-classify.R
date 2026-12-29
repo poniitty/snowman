@@ -69,3 +69,19 @@ test_that("the median bands are paired with the image bands as in the training d
   expect_equal(median_pairs("LE07", forest("B2", "mr_diff_B7")), own)
   expect_equal(median_pairs("LT05", model(cbind(B2 = y + d[, 1], mr_diff_B5 = d[, 2]))), own)
 })
+
+test_that("the models that classified a site are recorded", {
+  d <- tempfile("cls_"); dir.create(d)
+  f1 <- file.path(d, "latest_TM05.rds"); f2 <- file.path(d, "latest_LC08.rds")
+  saveRDS(list(a = 1), f1); saveRDS(list(a = 2), f2)
+  record_classifier_models(d, c(TM05 = f1, LC08 = f2), c(TM05 = 3, LC08 = 7))
+  record_classifier_models(d, c(LC08 = f2), 2, force = TRUE)
+  r <- utils::read.csv(file.path(d, "classifier_models.csv"), stringsAsFactors = FALSE)
+  expect_equal(nrow(r), 3)
+  expect_equal(r$sensor, c("TM05", "LC08", "LC08")); expect_equal(r$images, c(3, 7, 2))
+  expect_equal(r$model_md5[2], r$model_md5[3]); expect_false(r$model_md5[1] == r$model_md5[2])
+  expect_equal(r$model_md5[1], unname(tools::md5sum(f1)))
+  expect_equal(r$redone, c(FALSE, FALSE, TRUE))
+  expect_silent(record_classifier_models(d, character(0), integer(0)))               # nothing to record
+  expect_warning(record_classifier_models(file.path(d, "none", "x"), c(S2 = f1), 1), "could not be written")
+})
