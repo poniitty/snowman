@@ -280,7 +280,7 @@ extract_landsat <- function(aoi,
 
   lss <- tibble(file = new_files)
   if (!is.null(meta)) lss <- left_join(lss, meta[, intersect(meta_cols, names(meta))], by = "file")
-  lss <- parse_landsat_files(lss, site_name)
+  lss <- left_join(lss, parse_landsat_files(new_files, site_name), by = "file") %>% arrange(date)
 
   # Checking and coverages are CPU- and memory-bound: at most as many workers as cores
   pw <- cpu_workers(if (is.null(process_workers)) workers else process_workers, "checking the images")
@@ -361,21 +361,6 @@ extract_landsat <- function(aoi,
 
   attr(final, "failed") <- failed
   return(final)
-}
-
-# Internal Function: scene metadata from the image file names
-# (<satid>_<correction>_<pathrow>_<date>_<processing date>_<collection>_<tier>_<time>GMT.tif)
-parse_landsat_files <- function(lss, site_name) {
-  lss$area <- site_name
-  lss_parts <- str_split(lss$file, "_")
-  lss$collection <- gsub("0", "C", sapply(lss_parts, `[`, 6))
-  lss$tier <- sapply(lss_parts, `[`, 7)
-  lss$satid <- sapply(lss_parts, `[`, 1)
-  lss$path <- as.numeric(substr(sapply(lss_parts, `[`, 3), 1, 3))
-  lss$row <- as.numeric(substr(sapply(lss_parts, `[`, 3), 4, 6))
-  lss$date <- ymd(sapply(lss_parts, `[`, 4))
-  lss$time <- gsub(".tif", "", sapply(lss_parts, `[`, 8))
-  lss %>% arrange(date)
 }
 
 # Internal Function to Create a Base URL

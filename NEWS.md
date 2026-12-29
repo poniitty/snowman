@@ -1,3 +1,9 @@
+# snowman 0.3.2 (2026-12-29)
+
+* `extract_landsat()` stopped after the downloads with "a character vector argument expected", before the scene table was
+  written, in every run that had downloaded new images (since version 0.2.1: two internal functions had the same name).
+  The downloaded images are not lost: with this version, the same call goes on from them.
+
 # snowman 0.3.1 (2026-12-29)
 
 * `locate_landsat()` called with the scene table (`locate_landsat(image_df, ...)`, as in the README) checks the whole
