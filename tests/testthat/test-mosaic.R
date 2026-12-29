@@ -13,8 +13,45 @@ test_that("WRS rows are mosaicked without mixing the quality flags", {
   expect_true(all(m[row > 26, "QA_PIXEL"] == 1))
   expect_true(all(is.na(m[row > 26, "SR_B4"])))
   expect_false(any(qa_pixel_invalid(m[, "QA_PIXEL"])))
+  # where both rows have data the first one stays: no averages
   i <- row %in% 12:18
-  expect_equal(m[i, "SR_B5"], round((a[i, "SR_B5"] + b[i, "SR_B5"]) / 2), tolerance = 1e-4)
+  expect_equal(m[i, "SR_B5"], a[i, "SR_B5"])
+  expect_equal(m[row %in% 19:26, "SR_B5"], b[row %in% 19:26, "SR_B5"])
+})
+
+test_that("a displaced WRS row is laid on the other one by what the two show", {
+  w <- geo_world(); n <- w$n; row <- row(matrix(0, n, n)); d <- tempfile("m")
+  f <- c(geo_name("LT05", "T2", "1990-07-12", row = "011"), geo_name("LT05", "T1", "1990-07-12", row = "012"))
+  # the Tier 1 row covers the lower part, the Tier 2 row the upper part, displaced by 12 columns and -7 rows
+  geo_image(file.path(d, f[1]), geo_view(w, "summer", dx = 12, dy = -7), empty = row > 90, seed = 5, noise = 0.001)
+  geo_image(file.path(d, f[2]), geo_view(w, "summer"), empty = row < 60, seed = 5, noise = 0.001)
+  expect_equal(row_order(f), 2:1)                                                    # Tier 1 sets the place
+  expect_equal(row_order(sub("T2", "T1", f), c(0.4, 0.7)), 2:1)
+  expect_equal(row_shift(file.path(d, f[2]), file.path(d, f[1])), c(12, -7))
+  expect_true(mosaic_rows(f[2:1], d)); expect_equal(list.files(d), f[2])
+  x <- geo_read(file.path(d, f[2])); truth <- geo_view(w, "summer")
+  expect_equal(which(!x$ok), which((col(row) > n - 12 | row <= 7) & row < 60))       # the strips that the file lacks
+  expect_gt(stats::cor(x$x[x$ok], truth[x$ok]), 0.99)
+  expect_gt(stats::cor(x$x[x$ok & row < 60], truth[x$ok & row < 60]), 0.99)
+
+  # rows that fit, rows without a common pattern, and rows with too small an overlap stay as they are
+  a <- file.path(d, "a", f[2]); b <- file.path(d, "b", f[1])
+  geo_image(a, geo_view(w, "summer"), empty = row < 60)
+  geo_image(b, geo_view(w, "summer"), empty = row > 90, seed = 7); expect_equal(row_shift(a, b), c(0, 0))
+  geo_image(b, 0.28 + 0.03 * smooth_field(n, 1, 9), empty = row > 90); expect_equal(row_shift(a, b), c(0, 0))
+  geo_image(b, geo_view(w, "summer", dx = 12), empty = row > 65); expect_equal(row_shift(a, b), c(0, 0))
+})
+
+test_that("a row fills the edge of the other one, where some bands end", {
+  d <- tempfile("m")
+  f <- c("LC08_L2SP_196011_20200515_20200825_02_T1_100830GMT.tif", "LC08_L2SP_196012_20200515_20200825_02_T1_100854GMT.tif")
+  fake_image(d, f[1], rows = 1:18); fake_image(d, f[2], rows = 12:26)
+  r <- terra::rast(file.path(d, f[1])); r <- r * 1; v <- terra::values(r); row <- rep(1:30, each = 30)
+  v[row == 18, c("SR_B1", "SR_B2")] <- NA; terra::values(r) <- v
+  terra::writeRaster(r, file.path(d, f[1]), datatype = "INT2U", NAflag = 0, overwrite = TRUE)
+  b <- terra::values(terra::rast(file.path(d, f[2])))
+  expect_true(mosaic_rows(f, d)); m <- terra::values(terra::rast(file.path(d, f[1])))
+  expect_equal(m[row == 18, ], b[row == 18, ]); expect_equal(m[row < 18, ], v[row < 18, ])
 })
 
 test_that("impossible QA_PIXEL values are recognised, real ones are not", {

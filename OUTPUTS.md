@@ -10,7 +10,7 @@ and a Sentinel-2 site use the same layout, each in its own base directory.
 | `predictors/` | static layers (elevation, slope, land cover) and median images | `calc_static_predictors()`, `calc_predictors()` |
 | `classifications/` | per image: class and class probabilities of every pixel | `classify_landsat()`, `classify_sentinel2()` |
 | `snow_variables.tif` | multi-year snow variables per pixel | `calc_snow_variables()` |
-| `geolocation_landsat.csv` | geolocation check of the Landsat TM scenes | `locate_landsat()` |
+| `geolocation_landsat.csv` | geolocation check of the Landsat scenes | `locate_landsat()` |
 
 The packages kinos (snow reconstruction) and ruska (phenology) read these files from the same
 folders, under these names.
@@ -49,7 +49,7 @@ Contents:
 ### Landsat images
 
 Collection 2 Level-2 surface reflectance and temperature from Microsoft Planetary Computer, cropped
-to the site and mosaicked over the WRS rows that cover it. One GeoTIFF per acquisition, `INT2U`,
+to the site and joined from the WRS rows that cover it. One GeoTIFF per acquisition, `INT2U`,
 0 = no data. The layers are named after the USGS assets and keep the USGS scaling:
 
 | Layer | Content | To physical units |
@@ -59,17 +59,24 @@ to the site and mosaicked over the WRS rows that cover it. One GeoTIFF per acqui
 | `QA_PIXEL` | pixel quality bits (fill, cloud, cloud shadow, snow, water, confidences) | see USGS Collection 2 QA |
 | `QA_RADSAT` | radiometric saturation bits | |
 
-Where two WRS rows overlap, reflectances and temperature are averaged and the two QA layers are taken from the
-first row that has data. Images made before this (up to version 0.2.0) have averaged QA values there, which are
-meaningless: `repair_landsat_qa()` finds and replaces them. A saturated band (bright snow in the visible bands of
+Where the site lies in two WRS rows of a path, the rows are joined into one image, which keeps the name of the first
+one: a Tier 1 row if there is one. The other row is laid on it by what the two show in their overlap (a Tier 2 row can
+be displaced by kilometres) and only fills pixels that the first one leaves empty. Nothing is averaged. Images made by
+version 0.2.1 or earlier hold averages of the two rows, and those of version 0.2.0 or earlier averaged QA values, which
+are meaningless: `repair_landsat_qa()` finds and replaces the latter, `locate_landsat()` those that show the ground twice.
+A saturated band (bright snow in the visible bands of
 TM and ETM+) has the value 65535.
 
 TM and ETM+ images have 9 layers, OLI 10. They are numbered by their own band designations (TM
 `SR_B4` is NIR, OLI `SR_B5`). The median images and classifiers align them (see
 [Predictors](#predictors-predictors)).
 
-`imagery/geolocation_rejected/`: Tier 2 TM scenes that `locate_landsat()` found to show another
-place. They are moved here, not deleted, and are not used.
+`imagery/geolocation_rejected/`: Tier 2 TM and Landsat 7 scenes that `locate_landsat()` set aside because their place
+cannot be found. They are moved here, not deleted, and are not used by any later step. `scenes.csv` in the folder lists
+them, those that show most of the ground first, with the columns of the scene table and `geo_reason`: `no place found`,
+or `shows the ground twice` (two displaced WRS rows in one image that could not be downloaded again). To use a scene after
+a look by eye, run `locate_landsat(data.frame(file = "..."), site_name, base_landsat_dir, set_aside = FALSE)`. Scenes that
+are deleted here are not downloaded again.
 
 ### Sentinel-2 images
 
@@ -105,7 +112,7 @@ the table the later steps and `search_image_df()` use.
 | `fill_proportion` | share of the site without data in this image |
 | `cloud_proportion` | share of the site with high-confidence cloud (Landsat QA_PIXEL; Sentinel-2 SCL) |
 | `clear_proportion` | share of the site with data and without cloud |
-| `geo_status`, `geo_dx`, `geo_dy`, `geo_z`, `geo_support` | (Landsat TM, after `locate_landsat()`) see [Geolocation check](#geolocation-check-geolocation_landsatcsv) |
+| `geo_status`, `geo_dx`, `geo_dy`, `geo_x`, `geo_y`, `geo_z`, `geo_terrain`, `geo_parts`, `geo_version` | (Landsat, after `locate_landsat()`) see [Geolocation check](#geolocation-check-geolocation_landsatcsv) |
 | `PROCESSING_BASELINE`, `SUN_AZIMUTH`, `RELATIVE_ORBIT` | (Sentinel-2) processing baseline (needed for the reflectance offset), sun azimuth, relative orbit; the tile is part of the file name |
 
 Scenes with less than `min_clear` (default 0.1) of the site clear are not kept.
@@ -114,7 +121,7 @@ Scenes with less than `min_clear` (default 0.1) of the site clear are not kept.
 
 | File | Holds |
 |---|---|
-| `lss_rejected.csv`, `s2s_rejected.csv` | scenes not used, with their fill, cloud and clear shares: too cloudy at the QA screening or after download, or (Landsat, `reason` = `geolocation`) showing another place. They are not downloaded again on a re-run; delete the file (or use `force`) to check them again |
+| `lss_rejected.csv`, `s2s_rejected.csv` | scenes not used, with their fill, cloud and clear shares: too cloudy at the QA screening or after download, or (Landsat, `reason` = `geolocation`) without a place that can be found. They are not downloaded again on a re-run; delete the file (or use `force`) to check them again |
 | `lss.csv`, `s2s.csv` | catalogue metadata of every downloaded scene, also of those later rejected |
 | `download_log.csv` | every download attempt: `time`, `file`, `status` (`SUCCESS`, `EXISTS`, `NOT_NEEDED`, `ERROR`, `BROKEN`), `attempts`, `round`, `message`. Scenes with `ERROR` or `BROKEN` are tried again on a re-run |
 | `lss_screen_log.csv`, `s2s_screen_log.csv` | the clear-sky screening of the last run: per acquisition (`acq`) whether it passed (`ok`), its clear share (`clear`), time (`secs`), file reads (`reads`, `failed_reads`), whether it was read from overviews (`coarse`) and the `error` if any |
@@ -155,8 +162,7 @@ One GeoTIFF per image, same name and grid as the image, `INT1U`, 6 layers:
   use the static predictors (`COPDEM`, `slope`, `ESALC`, `ESAW`) and the median images.
 - **Caution:** because of those static predictors, the water and snow probabilities carry the
   site's usual pattern even when an image is of another place or garbled. Check the geolocation
-  (`locate_landsat()`, and kinos's `check_geolocation()`) rather than trusting a plausible-looking
-  classification.
+  (`locate_landsat()`) rather than trusting a plausible-looking classification.
 
 A pixel's observation counts as snow-free when `land + water` is high, as snow when `snow` is high,
 and as unknown when it is cloud or near cloud (see `calc_snow_variables()`).
@@ -223,26 +229,34 @@ Written by `calc_snow_variables()` into the site folder, in sites made by older 
 
 ## Geolocation check: `geolocation_landsat.csv`
 
-`locate_landsat()` checks Landsat TM scenes, which can be displaced by up to ~2 km. It compares each
-scene with references whose place is reliable (terrain shading from the DEM, lake shores, other
-sensors' images) over shifts up to a third of the site. One row per checked scene, appended on each
-run:
+Landsat scenes, mostly Tier 2 scenes of TM and Landsat 7, can be displaced by up to 8 km. `locate_landsat()` compares the
+fine pattern of the near infrared of each scene with the mean pattern of clear Tier 1 scenes of the season, at every
+shift. It checks all TM scenes, all Tier 2 scenes, the scenes that serve as reference and the 40 clearest Tier 1 scenes
+of each later sensor. The scene table `lss_final.csv` holds what later steps need:
 
 | Column | Meaning |
 |---|---|
-| `file`, `tier` | scene and tier |
-| `status` | `in place`, `relocated` (displaced; downloaded again at the found offset), `unverified` (no reference informative: kept), `no match` (shows another place or is garbled: Tier 2 dropped, see `imagery/geolocation_rejected/`), `no match, Tier 1 kept`, `relocation failed` |
-| `dx`, `dy` | offset of the content from its stated place, pixels east and south |
-| `z` | standardised height of the combined correlation peak |
-| `support` | number of references that agreed on the peak |
-| `clear`, `snow` | clear and snow-covered share of the scene |
-| `sun_elev` | sun elevation at acquisition (degrees) |
-| `z_terrain`, `z_water`, `z_fingerprint`, `z_control` | standardised peaks of each reference, and of the control scene |
-| `quadrants` | the offsets found in the four quadrants of the area, or a note |
-| `time` | when checked |
+| `geo_status` | `in place`; `relocated` (was displaced by more than 3 pixels; the image on disk is corrected); `unverified` (its place could not be found, mostly because of cloud; Tier 1 and Landsat 8-9 scenes, which were never displaced in the tests, and scenes that were taken back after a look by eye); `not checked` (the other Tier 1 scenes of Landsat 7-9) |
+| `geo_dx`, `geo_dy` | whole pixels (east, south) that the content was away from its place and has been moved back |
+| `geo_x`, `geo_y` | the offset that is left in the image (pixels east and south; under 0.75 where it could be measured well). Single scenes: accurate to 0.02-0.09 pixels. The median over the Tier 1 scenes of a sensor shows the sensor's own offset of a few metres, which ruska corrects for |
+| `geo_z` | height of the match, in standard deviations above the other shifts. 5 is needed for a scene in place, 7 for a displaced one; from 12 on the offset is measured well |
+| `geo_terrain` | `TRUE`: the scene lacked the terrain correction, which has been added; `FALSE`: it did not; empty: not a Tier 2 TM scene, or too little relief or cloud-free ground to tell |
+| `geo_parts` | largest offset left in one of nine parts of the image (pixels; Tier 2 TM scenes) |
+| `geo_version` | version of the check (2). Empty: not checked yet, or by snowman 0.2.1 or earlier |
 
-The status and offsets are also in `lss_final.csv` (`geo_status`, `geo_dx`, `geo_dy`, `geo_z`,
-`geo_support`). Relocated scenes are already corrected on disk.
+`geolocation_landsat.csv` has one row per checked scene, the latest check:
+
+| Column | Meaning |
+|---|---|
+| `file`, `sensor`, `tier`, `date` | the scene |
+| `status` | as `geo_status`, or `set aside: <reason>` |
+| `height`, `second_height` | heights of the match and of the next best one elsewhere, when first checked. A scene counts as displaced when the first is 1.3 times the second |
+| `found_dx`, `found_dy` | the offset found in this check (pixels east, south) |
+| `reference` | the references that showed it: `season`, or `near season` (a neighbouring half-month); `with cloud pixels`: including the pixels that the QA band calls cloud |
+| `with_data`, `clear` | share of the area with data, and without cloud (QA band) |
+| `action` | what was done: `downloaded again`, `moved by 1, 0 pixels`, `terrain correction added`, `stretch taken out`, `moved in the file, not downloaded` (run the check again with a connection), `place not confirmed`, ... |
+| `terrain_missing`, `stretch`, `parts` | details for Tier 2 TM scenes: missing terrain correction; largest displacement at a corner of the area by the stretch or turn that was taken out (pixels); as `geo_parts` |
+| `time`, `version` | when checked, version of the check |
 
 ---
 
@@ -250,9 +264,9 @@ The status and offsets are also in `lss_final.csv` (`geo_status`, `geo_dx`, `geo
 
 | Needed by | Files |
 |---|---|
-| kinos (snow reconstruction) | `snow_variables.tif`, `classifications/`, `predictors/` (DEM, land cover), `imagery/lss_final.csv`; the images themselves only for kinos's `check_geolocation()` |
+| kinos (snow reconstruction) | `snow_variables.tif`, `classifications/`, `predictors/` (DEM, land cover), `imagery/lss_final.csv` |
 | ruska (phenology) | the images (`imagery/`), `classifications/`, the scene table |
-| reclassification with a new model | images and `predictors/` |
+| reclassification with a new model, another geolocation check | images and `predictors/` |
 
 The images are the largest part of a site; delete them only when no package needs them any more.
 kinos's `clean_kinos(ls, "imagery")` does this for a kinos landscape and lists the files first.

@@ -2,116 +2,110 @@
 % Please edit documentation in R/locate_landsat.R
 \name{locate_landsat}
 \alias{locate_landsat}
-\title{Check and Correct the Geolocation of Landsat TM Scenes}
+\title{Check and Correct the Geolocation of Landsat Scenes}
 \usage{
 locate_landsat(
   image_df = NULL,
   site_name,
   base_landsat_dir,
-  sensors = c("LT04", "LT05"),
-  max_shift_frac = 1/3,
-  local_px = 3,
-  z_min = 8,
-  z_agree = 5,
-  z_strong = 20,
-  z_control = 12,
-  min_clear = 0.4,
-  ref_days = 20,
-  max_refs = 30,
   redownload = TRUE,
+  set_aside = TRUE,
   workers = 1,
-  force = FALSE,
-  group_days = 5,
-  group_size = 8
+  force = FALSE
 )
 }
 \arguments{
-\item{image_df}{The scene table of \code{\link[=extract_landsat]{extract_landsat()}} (default: \code{lss_final.csv} of the site).}
+\item{image_df}{Check only these scenes (a data frame with a column \code{file}, such as the scene table of
+\code{\link[=extract_landsat]{extract_landsat()}}). Default: all scenes of the site.}
 
 \item{site_name, base_landsat_dir}{As in \code{\link[=extract_landsat]{extract_landsat()}}.}
 
-\item{sensors}{Sensors whose scenes are checked (file name prefixes).}
+\item{redownload}{Download displaced scenes again. With \code{FALSE} their content is only moved in the file.}
 
-\item{max_shift_frac}{Largest shift searched, as a fraction of the area's width.}
-
-\item{local_px}{Offsets up to this many pixels count as in place.}
-
-\item{z_min, z_agree, z_strong, z_control}{Standardised peak heights (see Decisions): the height above the
-median of the correlation surface in units of 1.5 robust standard deviations.}
-
-\item{min_clear}{Smallest clear share (QA band) of a scene without a match (see Decisions).}
-
-\item{ref_days, max_refs}{Fingerprint references (see References).}
-
-\item{redownload}{Download relocated scenes again at their offset. With \code{FALSE} the offsets are only
-recorded.}
+\item{set_aside}{Move Tier 2 TM and Landsat 7 scenes whose place stays unknown to
+\verb{imagery/geolocation_rejected/}. With \code{FALSE} they are kept as "unverified", and those set aside earlier
+are taken back (only the scenes of \code{image_df}, if given).}
 
 \item{workers}{Parallel R processes.}
 
-\item{force}{Check scenes again that have a status.}
-
-\item{group_days, group_size}{Scenes are checked in groups of up to \code{group_size} scenes within the same
-\code{group_days} days of the year, which share their references and control (read and prepared once
-per group; the references are the ones nearest to the group's middle day).}
+\item{force}{Check all scenes again.}
 }
 \value{
-The scene table with the geolocation columns, invisibly.
+The scene table (\code{lss_final.csv}), invisibly, with the columns
+\itemize{
+\item \code{geo_status}: "in place", "relocated" (was displaced by more than 3 pixels), "unverified" (its place could not
+be found) or "not checked" (Tier 1 scenes of Landsat 7-9);
+\item \code{geo_dx}, \code{geo_dy}: whole pixels (east, south) that its content was away from its place and has been moved back;
+\item \code{geo_x}, \code{geo_y}: the offset that is left (pixels east and south);
+\item \code{geo_z}: height of the match;
+\item \code{geo_terrain}: \code{TRUE} where a missing terrain correction was added (\code{NA}: cannot be told, or not relevant);
+\item \code{geo_parts}: largest offset left in one of nine parts of the image (Tier 2 TM scenes; pixels);
+\item \code{geo_version}: version of the check (2).
+}
+
+\code{geolocation_landsat.csv} in the site's folder has the details of every checked scene.
 }
 \description{
-Some Landsat 4-5 TM scenes, mostly Tier 2, are not where their georeference says: in the tests up to
-2.2 km off, and some show another place entirely. Their pixels then get the predictors of the wrong
-place (classification), enter the median images, and give snow at the wrong place to every later
-analysis. This function checks every TM scene against references whose geolocation is reliable and
-that do not depend on the TM scenes, finds displaced scenes over a wide search, and downloads them
-again so that their content lands on its true place and fills the area. Run it after
-\code{\link[=extract_landsat]{extract_landsat()}} and \code{\link[=calc_static_predictors]{calc_static_predictors()}}, before \code{\link[=calc_predictors]{calc_predictors()}} and
-\code{\link[=classify_landsat]{classify_landsat()}}. Finer errors (a few pixels, in any sensor) are left to the packages that use
-the classifications (kinos, ruska).
+Some Landsat scenes are not where their georeference says: mostly Tier 2 scenes of Landsat 4-5 TM and
+Landsat 7, up to 8 km off in the tests. Their pixels then get the predictors of the wrong place
+(classification), enter the median images, and give snow and greenness at the wrong place to every later
+analysis. This function finds the place of every scene that can be displaced, whatever its sensor, and
+corrects it. kinos and ruska rely on its result. Run it after \code{\link[=extract_landsat]{extract_landsat()}} and
+\code{\link[=calc_static_predictors]{calc_static_predictors()}} (it needs their elevation model), before \code{\link[=calc_predictors]{calc_predictors()}} and
+\code{\link[=classify_landsat]{classify_landsat()}}.
 }
 \details{
-\strong{References} (each used where it carries information):
+\strong{How a scene is recognised.} By the fine pattern of the near infrared (each pixel minus the mean of its
+3 x 3 neighbourhood, divided by the local spread), which follows ridges, streams and shores. It is compared
+with the mean pattern of the 10 clearest Tier 1 Landsat 7-9 scenes of the season (24 half-months; Tier 1 TM
+scenes stand in where there are fewer than 3 of these), at every shift of up to a third of the area's width.
+Snow, haze and thin cloud do not matter as long as the ground shows: every scene is compared with and
+without the pixels that the QA band calls cloud. TM and Tier 2 Landsat 7 scenes that are not recognised get a second
+look, with shifts of up to 70 \% of the width and the references of the neighbouring half-months.
+
+The height of a match is counted in standard deviations above the other shifts around it, so the same limits
+hold at every site: 5 for a match within 3 pixels of the scene's place, 7 for one farther away, which must
+also be 1.3 times as high as any other (mirror images, which should match nowhere, reach 6).
+
+\strong{What is checked.} All TM scenes, all Tier 2 scenes and the scenes that serve as reference. Of the other
+Tier 1 scenes of Landsat 7-9 the 40 clearest of each sensor are measured as well, for the offset of a few metres
+that a sensor can have (\code{geo_x}, \code{geo_y}; ruska uses it in its models). The rest is not checked: none of 10 865
+such scenes in the tests was displaced.
+
+\strong{What is done.}
 \itemize{
-\item terrain shading: the cosine of the solar incidence angle on the DEM at the scene's sun position
-(from its acquisition time), against the scene's brightness (green band where the clear part is
-mostly snow, near infrared otherwise), both high-pass filtered. Strong under snow and at low sun;
-absent in flat terrain;
-\item water: ESA WorldCover water (\code{ESAW.tif}) against the scene's darkness in the near infrared on clear,
-snow-free pixels (lake shores, also in flat terrain; not when the lakes are frozen and snow-covered);
-\item fingerprints: NDSI, NDVI and near infrared of the scene against the mean of up to \code{max_refs}
-Tier 1 scenes of the other sensors (ETM+, OLI) within \code{ref_days} of the same day of the year,
-weighted by how consistent that reference is between odd and even years.
-All images and references are high-pass filtered (minus their 9 x 9 pixel mean), so that the
-correlations follow edges and shapes rather than broad gradients.
+\item Displaced scenes are downloaded again so that their content lands on its place and fills the area, and
+checked once more. Without a connection (or \code{redownload = FALSE}) their content is moved in the file, which
+leaves a strip of the area empty; the next run with a connection downloads them.
+\item Scenes that are clearly (height 12) 0.75 pixels or more off are moved by whole pixels in the file. Smaller
+offsets are only recorded: resampling would blur the image.
+\item Tier 2 TM scenes can lack the terrain correction (no ground control points were found for them): high ground
+is then displaced away from the satellite's track, by up to 5 pixels per 1000 m. It is put back with the
+elevation model and the view angle, where this fits the reference clearly better. A small stretch or turn
+of such an image is taken out as well.
+\item Images that show the ground twice (two WRS rows of a pass, one of them displaced, averaged by snowman up to
+0.2.1) are downloaded again.
+\item Tier 2 TM and Landsat 7 scenes whose place stays unknown, mostly because of cloud, are moved to
+\verb{imagery/geolocation_rejected/} (\code{set_aside}). \code{scenes.csv} in that folder lists them, those that show most
+ground first, for a look by eye. They are not used by any later step. All other scenes that are
+not recognised are kept ("unverified"), and so are all of them where the check does not recognise the clear Tier 1
+scenes of the season either (a landscape without a lasting pattern).
 }
 
-\strong{Search.} For every reference, the masked normalised cross-correlation for every shift up to
-\code{max_shift_frac} of the area's width in each direction (one third: at least 44 \% of the area still
-overlaps) is computed at once with FFTs at full resolution, so no coarse-to-fine steps are needed.
-Each correlation surface is standardised by its robust spread (median, MAD), and the surfaces of the
-informative references are summed.
+Images that are changed lose their classification, so that \code{\link[=classify_landsat]{classify_landsat()}} classifies them again.
 
-\strong{Decisions.} A reference's own peak counts when its standardised height reaches \code{z_min}; another
-reference agrees when its peak lies within 2 pixels and reaches \code{z_agree}. A peak is confirmed by one
-counting and one agreeing reference, or by one reference reaching \code{z_strong}, and not at the edge of
-the search.
-\itemize{
-\item in place: the combined peak is within \code{local_px} of zero and reaches \code{z_min};
-\item relocated: a confirmed peak farther away, and the offsets found separately in the four quadrants of
-the area agree within one pixel (a pure shift, no rotation or distortion). The scene is downloaded
-again at the offset (\code{redownload});
-\item no match: a confirmed offset whose quadrants disagree, or a scene without a confirmed peak anywhere
-although it is clear in at least \code{min_clear} of the area and the references recognise an in-place
-scene of that season: a control scene (the clearest of the five reference scenes nearest in day of
-the year, left out of the fingerprint reference) reaches \code{z_control} near zero. Such a scene shows
-another place, is garbled, or is covered by cloud or haze that its QA band missed (in the tests
-both happened); it is of no use either way. Tier 2 scenes without a match are dropped from everything that follows: their images are moved to
-\verb{imagery/geolocation_rejected/} and they are recorded in \code{lss_rejected.csv}, so they are not
-downloaded again. Tier 1 scenes without a match are kept and flagged;
-\item unverified: none of these (cloudy; flat, snow-covered and lake-poor; references that do not
-recognise the season): kept.
+\strong{Repeated runs} check only scenes that are new, or whose download failed. Scenes that were checked or set aside
+by snowman up to 0.2.1 are checked again once.
 }
+\examples{
+\dontrun{
+image_df <- locate_landsat(site_name = "Kilpisjarvi", base_landsat_dir = "/data/landsat", workers = 8)
+table(image_df$geo_status, image_df$tier)
 
-The result is added to \code{lss_final.csv} (\code{geo_status}; \code{geo_dx}, \code{geo_dy}: for relocated scenes, the
-pixels east and south of its place that the content was found; \code{geo_z}, \code{geo_support}) and written in full to
-\code{geolocation_landsat.csv}. Scenes with a status are not checked again unless \code{force}.
+# scenes without a place: look at them, and take back the ones that are fine
+dir <- "/data/landsat/Kilpisjarvi/imagery/geolocation_rejected"
+aside <- read.csv(file.path(dir, "scenes.csv"))
+terra::plotRGB(terra::rast(file.path(dir, aside$file[1])), 4, 3, 2, stretch = "lin")
+locate_landsat(aside[1, ], "Kilpisjarvi", "/data/landsat", set_aside = FALSE)
+}
 }

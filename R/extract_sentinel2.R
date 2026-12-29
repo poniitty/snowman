@@ -611,14 +611,14 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
       sf::sf_use_s2(TRUE)
     })
   })
-  itst <- itst[as.numeric(st_area(itst)) > 1e4, ]   # at least 0.01 km2 of the AOI
+  itst <- itst[area_m2(itst, epsg) > 1e4, ]   # at least 0.01 km2 of the AOI
 
   if (nrow(itst) == 0) {
     print("No new Sentinel-2 scenes to download!")
     return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
   }
 
-  itst$area <- as.numeric(st_area(itst)) / (1000 * 1000)
+  itst$area <- area_m2(itst, epsg) / (1000 * 1000)
   itst$.aoi_clear <- NA_real_    # clear proportion of the AOI from the screening (below), where known
 
   # Only the tiles needed to cover the AOI: an acquisition's tiles (MGRS tiles overlap, by much more
@@ -626,9 +626,9 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
   # each adds at least 0.1% of the AOI; once 99.9% is covered the rest are not downloaded. Ties go to
   # tiles in the AOI's UTM zone (no reprojection). Not for `groups` (those tiles are wanted as such).
   if (is.null(groups)) {
-    # the AOI's area measured like the footprints' (in geographic coordinates), so that a covering
+    # the AOI's area measured like the footprints' (cut in geographic coordinates), so that a covering
     # tile gives exactly 100%
-    aoi_km2_all <- as.numeric(st_area(st_transform(aoi, st_crs(itst)))) / (1000 * 1000)
+    aoi_km2_all <- area_m2(st_transform(aoi, st_crs(itst)), epsg) / (1000 * 1000)
     ep <- setNames(vapply(it_obj$features, item_epsg, numeric(1)),
                    vapply(it_obj$features, function(x) as.character(x$id), character(1)))
     itst$.epsg_ok <- ep[itst$.item_id] %in% epsg
@@ -710,7 +710,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
         cov <- itst$area[ix[1]]
         for (j in ix[-1]) {
           if (cov >= 0.999 * aoi_km2_all) break
-          new_cov <- as.numeric(st_area(st_union(geo[c(chosen, j)]))) / (1000 * 1000)
+          new_cov <- area_m2(st_union(geo[c(chosen, j)]), epsg) / (1000 * 1000)
           if (new_cov - cov > 0.001 * aoi_km2_all) { chosen <- c(chosen, j); cov <- new_cov }
         }
         chosen
@@ -741,7 +741,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
   # few years only); within a year, those covering most of the AOI and with the lowest catalogue
   # cloud cover first.
   if (!is.null(max_per_month)) {
-    aoi_km2 <- as.numeric(st_area(st_transform(aoi, st_crs(itst)))) / (1000 * 1000)
+    aoi_km2 <- area_m2(st_transform(aoi, st_crs(itst)), epsg) / (1000 * 1000)
     kp <- strsplit(as.character(excl_groups), "_")
     known_acq <- unique(vapply(kp, function(z) paste(z[1], z[3], if (length(z) >= 4) z[4] else ""), character(1)))
     known_dates <- suppressWarnings(ymd(vapply(strsplit(known_acq, " "), `[`, character(1), 2)))
@@ -800,7 +800,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
             # More than two items: keep all, they are merged in the mosaicking step
             x <- x
           } else {
-            stint <- st_intersection(x) %>% st_make_valid() %>% slice(2) %>% st_area %>% as.numeric()
+            stint <- st_intersection(x) %>% st_make_valid() %>% slice(2) %>% area_m2(epsg)
             x <- x %>% filter(area > stint / (1000 * 1000) + 1)
           }
         }

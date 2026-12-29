@@ -20,7 +20,7 @@ repair_landsat_qa(
 \item{min_share}{Smallest share of impossible values (of the pixels with data) for an image to count as
 affected.}
 
-\item{workers}{Parallel R processes for reading the images.}
+\item{workers}{Parallel R processes for reading the images and for the downloads.}
 }
 \value{
 A data frame with one row per affected image: \code{file}, \code{share} (impossible \code{QA_PIXEL} values) and,
@@ -36,17 +36,17 @@ reads as snow and water, and other combinations as fill. The reflectances are no
 \details{
 The function reads the \code{QA_PIXEL} layer of every image that is on disk and counts the values that
 Landsat Collection 2 never holds (a flag that disagrees with its confidence bits, or a reserved
-confidence). With \code{repair = TRUE} the rows of the affected acquisitions are downloaded again and mosaicked
-with the flags of the first row that has data; the image keeps its name, place and (for scenes moved by
-\code{\link[=locate_landsat]{locate_landsat()}}) offset, and its classification is deleted. Then run \code{\link[=classify_landsat]{classify_landsat()}} again, which
-classifies the repaired images only, and rebuild what was made from them (ruska's \code{build_cube()} notices the
-changed files).
+confidence). With \code{repair = TRUE} the rows of the affected acquisitions are downloaded again and joined
+with the flags of the row that each pixel comes from; the image keeps its name, place and (for scenes moved by
+\code{\link[=locate_landsat]{locate_landsat()}}) offset, and its classification is deleted. Then run \code{\link[=locate_landsat]{locate_landsat()}} and
+\code{\link[=classify_landsat]{classify_landsat()}} again, which check and classify the repaired images only, and rebuild what was made from
+them (ruska's \code{build_cube()} notices the changed files).
 }
 \examples{
 \dontrun{
 repair_landsat_qa("Kilpisjarvi", "/data/landsat", repair = FALSE)   # which images are affected?
-repair_landsat_qa("Kilpisjarvi", "/data/landsat")
-image_df <- search_image_df("Kilpisjarvi", "/data/landsat")
+repair_landsat_qa("Kilpisjarvi", "/data/landsat", workers = 4)
+image_df <- locate_landsat(site_name = "Kilpisjarvi", base_landsat_dir = "/data/landsat", workers = 4)
 classify_landsat(image_df, site_name = "Kilpisjarvi", base_landsat_dir = "/data/landsat", workers = 4)
 }
 }
