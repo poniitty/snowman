@@ -4,12 +4,10 @@
 #' It processes the area of interest (AOI), transforms coordinates, and downloads
 #' the relevant Sentinel-2 L2A scenes from Microsoft Planetary Computer.
 #'
-#' Downloads are robust to temporary throttling by the Planetary Computer: GDAL
-#' retries failed HTTP requests (`http_retries`), each scene is attempted up to
-#' `max_retries` times with growing waits, and scenes that still fail are retried
-#' in up to `retry_rounds` further rounds. Every scene's outcome is appended to
-#' `imagery/download_log.csv`; scenes that could not be downloaded are reported
-#' in a warning and attempted again when the function is run again.
+#' When a scene cannot be downloaded, the archive (Microsoft Planetary Computer) is asked for the reason, and
+#' only a busy archive or a lost connection is waited for; see [extract_landsat()] for what happens in each case. Every
+#' scene's outcome is appended to `imagery/download_log.csv`. Missing scenes are tried again when the function is run
+#' again.
 #'
 #' The function can be re-run to update a site (e.g. with a later `end_date`): it
 #' downloads only scenes that are not yet known. Known scenes are images on disk,
@@ -47,11 +45,8 @@
 #' for these short-lived files.
 #' @param data_source A character string representing the data source (currently only option is "rstac").
 #' @param force Logical, if TRUE deletes all previously downloaded imagery and the scene tables.
-#' @param max_retries Attempts per scene within one round (default 5), with waits of about 5, 10, 20, 40 s.
-#' @param retry_rounds Further rounds for scenes that failed in all their attempts (default 2).
-#' @param retry_wait Pause in seconds before retry round k is `k * retry_wait` (default 60).
-#' @param http_retries,http_retry_delay GDAL's own retries of failed HTTP requests and the initial
-#' delay in seconds (GDAL_HTTP_MAX_RETRY, GDAL_HTTP_RETRY_DELAY).
+#' @param max_retries,retry_rounds,retry_wait,max_wait,max_failed,http_retries,http_retry_delay How failed downloads
+#' are treated, as in [extract_landsat()].
 #' @param groups Optional character vector of scene groups `"<sat>_<tile>_<yyyymmdd>"` (e.g.
 #' `"S2A_T33WXR_20170903"`): only these scenes are downloaded (not screened for clear sky; subject to
 #' `minclouds` if given). The search period is then the range of
@@ -91,7 +86,7 @@
 #' to harmonise the reflectance offset of baseline 04.00 and later, and the acquisition geometry in
 #' `SUN_ELEVATION`, `SUN_AZIMUTH` and `RELATIVE_ORBIT`; scenes of earlier runs that lack the latter two get
 #' them on a re-run covering their dates), or NULL if there are none. Scenes that could not be downloaded in this run
-#' are in `attr(result, "failed")`.
+#' are in `attr(result, "failed")`, with the reason (`status`, `message`).
 #' @export
 #' @import rstac dplyr sf terra lubridate stringr parallel tibble readr future future.apply
 extract_sentinel2 <- function(aoi,
@@ -106,11 +101,13 @@ extract_sentinel2 <- function(aoi,
                             workers = 1,
                             data_source = "rstac",
                             force = FALSE,
-                            max_retries = 5,
+                            max_retries = 3,
                             retry_rounds = 2,
                             retry_wait = 60,
-                            http_retries = 10,
-                            http_retry_delay = 5,
+                            max_wait = getOption("snowman.max_wait", 60),
+                            max_failed = 0.05,
+                            http_retries = 3,
+                            http_retry_delay = 2,
                             groups = NULL,
                             max_per_month = NULL,
                             min_clear = 0.05,
@@ -133,33 +130,11 @@ extract_sentinel2 <- function(aoi,
     end_date <- as.character(max(g_dates) + 1)
   }
 
-  # --- 1. PORTABLE PARALLEL SETUP (Final, Stable Version) ---
-  # Check if running inside RStudio/RStudio Server (where multicore is unstable)
-  # We use parallelly::supportsMulticore() == FALSE on Linux/Darwin to detect RStudio Server.
-  is_rstudio_env <- parallelly::supportsMulticore() == FALSE && Sys.info()['sysname'] %in% c("Linux", "Darwin")
-
-  # Determine how many workers are currently running in the active plan.
-  current_plan_workers <- future::nbrOfWorkers()
-
-  if (workers > 1 && current_plan_workers <= 1) {
-    oplan <- future::plan()
-    os_type <- Sys.info()['sysname']
-    if (os_type == "Windows" || is_rstudio_env) {
-      future::plan(future::multisession, workers = workers)
-      message(paste("Setting parallel plan to 'multisession' (Sockets) with", workers, "workers for cross-platform stability."))
-    } else if (os_type %in% c("Linux", "Darwin")) {
-      future::plan(future::multicore, workers = workers)
-      message(paste("Setting parallel plan to 'multicore' (Forking) with", workers, "workers."))
-    }
-    # the workers started here are stopped when the function exits (idle workers left running
-    # could be reused later for CPU-heavy steps, with more workers than cores)
-    on.exit(future::plan(oplan), add = TRUE)
-  } else if (workers > 1 && current_plan_workers > 1) {
-    message(paste("Reusing existing parallel plan with", current_plan_workers, "workers."))
-  } else {
-    future::plan(future::sequential)
-  }
-  # --- END OF SETUP ---
+  # --- 1. WORKERS FOR THE DOWNLOADS ---
+  # A plan with workers that the user has set is used as it is; workers started here are stopped when the function exits
+  # (idle workers left running could be reused later for CPU-heavy steps, with more workers than cores)
+  oplan <- set_download_workers(workers)
+  if (!is.null(oplan)) on.exit(future::plan(oplan), add = TRUE)
 
   # Restore the user's global sf and terra settings when the function exits
   old_s2 <- sf::sf_use_s2()
@@ -228,7 +203,7 @@ extract_sentinel2 <- function(aoi,
     unlink(list.files(area_sentinel2_dir, pattern = "GMT.tif$", full.names = TRUE))
     unlink(file.path(area_sentinel2_dir, c("s2s.csv", "s2s_final.csv", "s2s_rejected.csv")))
   }
-  unlink(list.files(area_sentinel2_dir, pattern = "\\.part$", full.names = TRUE)) # leftovers of interrupted runs
+  unlink(list.files(area_sentinel2_dir, pattern = "\\.part(\\.vrt)?$", full.names = TRUE), recursive = TRUE) # leftovers of interrupted runs
 
   # Scenes that need no download (see the function description), and the scene
   # table of earlier runs, to which new scenes are added
@@ -237,7 +212,8 @@ extract_sentinel2 <- function(aoi,
   # acquisitions that need no further tiles (complete, or not on disk any more); partial images on
   # disk stay open, so their missing tiles are downloaded and mosaicked with them
   closed_acq <- if (is.null(groups)) {
-    closed_acquisitions(area_sentinel2_dir, "s2s_final.csv", "s2s_rejected.csv", acq_of = s2_acq_of_file)
+    closed_acquisitions(area_sentinel2_dir, "s2s_final.csv", "s2s_rejected.csv", acq_of = s2_acq_of_file,
+                        coverages = function(f) fill_of_images(f, area_sentinel2_dir, calc_coverages_s2))
   } else character(0)
   final_file <- file.path(area_sentinel2_dir, "s2s_final.csv")
   prev_final <- if (file.exists(final_file)) {
@@ -265,8 +241,9 @@ extract_sentinel2 <- function(aoi,
                                excl_acq = closed_acq,
                                sats = sats, area_sentinel2_dir = area_sentinel2_dir, minclouds = minclouds,
                                min_clear = min_clear, groups = groups, max_per_month = max_per_month,
-                               max_retries = max_retries, retry_rounds = retry_rounds, retry_wait = retry_wait,
-                               http_retries = http_retries, http_retry_delay = http_retry_delay,
+                               max_retries = max_retries, http_retries = http_retries, http_retry_delay = http_retry_delay,
+                               rounds = list(watch = new_watch(retry_wait, max_wait), retry_rounds = retry_rounds,
+                                             max_failed = max_failed, n_known = length(known)),
                                screen_workers = screen_workers,
                                bands = bands)
   }
@@ -278,7 +255,7 @@ extract_sentinel2 <- function(aoi,
   }
   write_download_log(dl$log, area_sentinel2_dir)
   report_downloads(dl$log, length(known), area_sentinel2_dir)
-  failed <- if (is.null(dl$log)) NULL else dl$log %>% filter(status %in% c("ERROR", "BROKEN"))
+  failed <- if (is.null(dl$log)) NULL else dl$log %>% filter(status %in% failed_status)
   # tiles that do not reach the AOI are recorded as rejected, so they are not searched for again
   no_ov <- if (is.null(dl$log)) NULL else dl$log %>% filter(status == "NO_OVERLAP")
   if (!is.null(no_ov) && nrow(no_ov) > 0) {
@@ -299,6 +276,11 @@ extract_sentinel2 <- function(aoi,
                                 col_types = readr::cols(.default = "c"))
     meta <- bind_rows(old_meta[, intersect(meta_cols, names(old_meta))], meta)
   }
+  meta <- bind_rows(meta, dl$known)
+  if (nrow(meta) > 0) meta <- meta %>% distinct(file, .keep_all = TRUE) else meta <- NULL
+  before <- prev_final
+  prev_final <- fill_from_meta(prev_final, meta, c("DATE_ACQUIRED", "CLOUD_COVER", "SUN_ELEVATION", "PROCESSING_BASELINE"))
+  completed <- !identical(before, prev_final)
   # acquisition geometry (relative orbit, sun azimuth) also for scenes of earlier runs that lack it
   meta <- s2_fill_geometry(meta, dl$props)
   n_prev_missing <- s2_n_missing_geometry(prev_final)
@@ -329,14 +311,17 @@ extract_sentinel2 <- function(aoi,
   }
   if (length(new_files) == 0) {
     if (is.null(prev_final)) {
+      stop_if_many_failed(dl$log, length(known), max_failed, area_sentinel2_dir)
       print("Zero Sentinel-2 scenes found or downloaded!")
       return(NULL)
     }
     out <- readr::type_convert(prev_final, col_types = readr::cols())
+    if (completed) write_csv(out, final_file)
     if (geometry_added) {
       write_csv(out, final_file)
       message("Acquisition geometry (relative orbit, sun azimuth) added to the scenes of ", final_file)
     }
+    stop_if_many_failed(dl$log, length(known), max_failed, area_sentinel2_dir)
     attr(out, "failed") <- failed
     return(out)
   }
@@ -428,6 +413,7 @@ extract_sentinel2 <- function(aoi,
   write_csv(final, final_file)
   message(nrow(s2s), " new scene(s) added; ", nrow(final), " scenes in ", final_file)
 
+  stop_if_many_failed(dl$log, length(known), max_failed, area_sentinel2_dir)
   attr(final, "failed") <- failed
   return(final)
 }
@@ -516,17 +502,6 @@ mosaic_tiles_s2 <- function(fs, image_dir) {
   }, error = function(e) conditionMessage(e))
 }
 
-# Internal Function to Create a Signed Sentinel-2 vsicurl URL
-make_vsicurl_url_s2 <- function(base_url) {
-  paste0(
-    "/vsicurl",
-    "?pc_url_signing=yes",
-    "&pc_collection=sentinel-2-l2a",   # differs from landsat-c2-l2
-    "&url=",
-    base_url
-  )
-}
-
 # Internal: short satellite code of a Planetary Computer platform name
 s2_short <- function(platform) {
   unname(c("Sentinel-2A" = "S2A", "Sentinel-2B" = "S2B", "Sentinel-2C" = "S2C", "Sentinel-2D" = "S2D")[platform])
@@ -539,17 +514,24 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
                                    start_date, end_date, months = 1:12,
                                    minclouds = NULL, min_clear = 0.05, area_sentinel2_dir, workers,
                                    groups = NULL, max_per_month = NULL,
-                                   max_retries = 5, retry_rounds = 2, retry_wait = 60,
-                                   http_retries = 10, http_retry_delay = 5, bands = s2_band_key,
+                                   max_retries = 3, http_retries = 3, http_retry_delay = 2, rounds = list(),
+                                   bands = s2_band_key,
                                    screen_workers = NULL) {
 
   rejected_screen <- NULL
   # Search (all pages, retried if the API is busy)
-  it_obj <- stac_search_all("sentinel-2-l2a", aoi, start_date, end_date)
+  if (is.null(rounds$watch)) rounds$watch <- new_watch()
+  it_obj <- stac_search_all("sentinel-2-l2a", aoi, start_date, end_date, rounds$watch)
 
   # Acquisition geometry of every item found (before any filtering), by image file name: used for the
   # new scenes and to complete the scene tables of earlier runs (see s2_fill_geometry())
   props <- s2_geometry_props(it_obj$features)
+  # catalogue data of images that the site has already (a run that was killed leaves them without)
+  known_items <- item_meta(it_obj$features, s2_item_file, list.files(area_sentinel2_dir, pattern = "GMT.tif$"))
+  prop1 <- function(nm) lapply(it_obj$features[known_items$item], function(x) x$properties[[nm]])
+  known_items$PROCESSING_BASELINE <- s2_baseline_prop(prop1("s2:processing_baseline"), prop1("s2:product_uri"), nrow(known_items))
+  known_items$item <- NULL
+  give <- function(...) c(list(...), list(known = known_items))
 
   # scene group of a catalogue item <sat>_<tile>_<date> (the form of the `groups` argument), and its
   # key <sat>_<tile>_<date>_<time> in the same form as group_from_file() (the time separates two
@@ -593,7 +575,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
 
   if (length(it_obj$features) == 0) {
     print("No new Sentinel-2 scenes to download!")
-    return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
+    return(give(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
   }
 
   suppressMessages({
@@ -615,7 +597,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
 
   if (nrow(itst) == 0) {
     print("No new Sentinel-2 scenes to download!")
-    return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
+    return(give(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
   }
 
   itst$area <- area_m2(itst, epsg) / (1000 * 1000)
@@ -658,18 +640,20 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
       feats <- it_obj$features[match(ids_new, vapply(it_obj$features, function(x) as.character(x$id), character(1)))]
       acq_items <- vapply(feats, feat_acq, character(1))
       grid <- s2_grid(it_obj, aoi, epsg)
-      qa_url <- function(x) make_vsicurl_url_s2(x$assets$SCL$href)
+      qa_url <- function(x) signed_vsicurl(x$assets$SCL$href, "sentinel-2-l2a")
       screen <- screen_acquisitions(feats, acq_items, qa_url, qa_class_s2, grid$exte, 20, sf::st_crs(aoi)$wkt,
                                     label = "tile", prio = itst$area[match(ids_new, itst$.item_id)],
-                                    fill_value = 0, workers = screen_pool_size(screen_workers, workers),
+                                    fill_value = 0, workers = screen_pool_size(screen_workers, workers), rounds = rounds,
                                     log_file = file.path(area_sentinel2_dir, "s2s_screen_log.csv"))
       kp <- strsplit(as.character(excl_groups), "_")
       open_acq <- unique(vapply(kp, function(z) if (length(z) >= 4) paste(z[1], z[3], z[4], sep = "_") else NA_character_,
                                 character(1)))
       screen$keep <- !screen$ok | screen$acq %in% open_acq | screen$clear >= min_clear
       rej <- screen[!screen$keep, ]
-      message(sum(!screen$ok), " acquisition(s) could not be checked (downloaded as before); ", nrow(rej),
-              " of ", sum(screen$ok), " checked have less than ", 100 * min_clear, " % of the AOI clear and are skipped")
+      gave_up <- isTRUE(attr(screen, "gave_up"))
+      message("  ", if (any(!screen$ok)) paste0(sum(!screen$ok), " acquisition(s) could not be checked",
+                                                if (!gave_up) " (they are downloaded and checked then)", "; "),
+              nrow(rej), " of ", sum(screen$ok), " checked have less than ", 100 * min_clear, " % of the AOI clear and are skipped")
       acq_of_id <- setNames(vapply(it_obj$features, feat_acq, character(1)),
                             vapply(it_obj$features, function(x) as.character(x$id), character(1)))
       row_acq <- unname(acq_of_id[itst$.item_id])
@@ -688,7 +672,11 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
       itst <- itst[keep_rows, ]; newest <- newest[keep_rows]; acq_id <- acq_id[keep_rows]
       if (nrow(itst) == 0) {
         print("No new Sentinel-2 scenes with clear sky over the AOI to download!")
-        return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
+        return(give(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
+      }
+      if (gave_up) {
+        left <- vapply(it_obj$features, function(x) as.character(x$id), character(1)) %in% itst$.item_id[newest]
+        return(give(meta = NULL, log = not_tried(it_obj$features[left], s2_item_file, rounds$watch), props = props, rejected = rejected_screen))
       }
       screened_acq <- screen$acq[screen$ok & screen$keep]
       screened_need <- attr(screen, "need")
@@ -777,7 +765,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
       select(-.acq, -.known)
     if (nrow(itst) == 0) {
       print("No new Sentinel-2 scenes to download (max_per_month reached)!")
-      return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
+      return(give(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
     }
   }
 
@@ -823,15 +811,13 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
   # unknown items are partial duplicates of downloaded scenes)
   if (length(it_obj$features) == 0) {
     print("No new Sentinel-2 scenes to download!")
-    return(list(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
+    return(give(meta = NULL, log = NULL, props = props, rejected = rejected_screen))
   }
   message(length(it_obj$features), " Sentinel-2 scene(s) to download")
 
   # --- DOWNLOAD IN PARALLEL (FUTURE), WITH RETRIES ---
-  res <- process_features_in_parallel_s2(it_obj, area_sentinel2_dir, aoi, workers, epsg = epsg,
-                                         max_retries = max_retries, retry_rounds = retry_rounds,
-                                         retry_wait = retry_wait, http_retries = http_retries,
-                                         http_retry_delay = http_retry_delay, bands = bands)
+  res <- process_features_in_parallel_s2(it_obj, area_sentinel2_dir, aoi, epsg, max_retries, http_retries, http_retry_delay,
+                                         bands, rounds)
 
   # Check of the skipped tiles against the data: if the downloaded tiles of an acquisition leave
   # more than 0.5% of the AOI without valid pixels (a footprint can be larger than the tile's
@@ -854,10 +840,8 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
               " downloaded after all: the other tiles left part of the AOI without data")
       it_need <- it_skipped
       it_need$features <- it_skipped$features[need]
-      res2 <- process_features_in_parallel_s2(it_need, area_sentinel2_dir, aoi, workers, epsg = epsg,
-                                              max_retries = max_retries, retry_rounds = retry_rounds,
-                                              retry_wait = retry_wait, http_retries = http_retries,
-                                              http_retry_delay = http_retry_delay, bands = bands)
+      res2 <- process_features_in_parallel_s2(it_need, area_sentinel2_dir, aoi, epsg, max_retries, http_retries,
+                                              http_retry_delay, bands, rounds)
       res <- bind_rows(res, res2)
       it_obj$features <- c(it_obj$features, it_need$features)
       itst <- bind_rows(itst, itst_skipped %>% filter(.item_id %in% sk_ids[need]))
@@ -889,7 +873,7 @@ extract_sentinel2_stac <- function(aoi, epsg, excl_groups, site_name, excl_acq =
     left_join(props, by = "file") %>%
     rownames_to_column("id")
 
-  return(list(meta = idsALL, log = res, props = props, rejected = rejected_screen))
+  return(give(meta = idsALL, log = res, props = props, rejected = rejected_screen))
 }
 
 # Internal: the AOI's 10 m grid; the pixel alignment from a tile's B04 in the target UTM zone.
@@ -899,7 +883,8 @@ s2_grid <- function(it_obj, aoi, epsg) {
   grid_origin <- c(0, 0) # Sentinel-2 UTM grid: pixel corners at 10 m multiples
   idx <- which(vapply(it_obj$features, item_epsg, numeric(1)) == epsg)
   if (length(idx) > 0) {
-    tmp_url <- make_vsicurl_url_s2(it_obj$features[[idx[1]]]$assets$B04$href)
+    cloud_gdal_env()
+    tmp_url <- signed_vsicurl(it_obj$features[[idx[1]]]$assets$B04$href, "sentinel-2-l2a")
     r_scene <- try(terra::rast(tmp_url), silent = TRUE)
     if (!inherits(r_scene, "try-error")) {
       grid_origin <- terra::origin(r_scene)
@@ -909,43 +894,34 @@ s2_grid <- function(it_obj, aoi, epsg) {
   list(exte = aoi_grid_extent(aoi, epsg, reso_val, grid_origin), reso = reso_val)
 }
 
-#' Internal Function: Parallel Feature Processing (Sentinel-2) with Grid Alignment
-process_features_in_parallel_s2 <- function(it_obj, area_sentinel2_dir, aoi, workers, epsg,
-                                            max_retries = 5, retry_rounds = 2, retry_wait = 60,
-                                            http_retries = 10, http_retry_delay = 5, bands = s2_band_key) {
-
-  # Build grid template from a feature whose native EPSG matches the target.
-  # Use B04 (red, 10 m) as the template band. The extent comes from the AOI
-  # itself (not from one tile, which may cover only part of the AOI); only the
-  # pixel alignment is taken from a tile.
+# Internal: downloads the catalogue items on the 10 m grid of the area (s2_grid(): the extent comes from the AOI itself, not
+# from one tile, which may cover only part of it; only the pixel alignment is taken from a tile), in parallel and with
+# retries. `rounds`: the arguments of download_rounds() for them
+process_features_in_parallel_s2 <- function(it_obj, area_sentinel2_dir, aoi, epsg, max_retries = 3, http_retries = 3,
+                                            http_retry_delay = 2, bands = s2_band_key, rounds = list()) {
   Sys.setenv(GDAL_HTTP_MAX_RETRY = http_retries, GDAL_HTTP_RETRY_DELAY = http_retry_delay)
   cloud_gdal_env()
   grid <- s2_grid(it_obj, aoi, epsg)
-  exte_vals <- grid$exte; reso_val <- grid$reso
-
-  download_rounds(it_obj$features, process_feature_s2,
-                  list(area_sentinel2_dir = area_sentinel2_dir, aoi = aoi, exte = exte_vals, reso = reso_val,
-                       max_retries = max_retries, http_retries = http_retries,
-                       http_retry_delay = http_retry_delay, band_key = bands),
-                  retry_rounds = retry_rounds, retry_wait = retry_wait, file_fun = s2_item_file)
+  do.call(download_rounds, c(list(
+    it_obj$features, process_feature_s2,
+    list(area_sentinel2_dir = area_sentinel2_dir, aoi = aoi, exte = grid$exte, reso = grid$reso, max_retries = max_retries,
+         http_retries = http_retries, http_retry_delay = http_retry_delay, band_key = bands),
+    image_dir = area_sentinel2_dir, file_fun = s2_item_file, href_fun = function(ft) ft$assets$B04$href), rounds))
 }
 
-#' Internal Function: Single Sentinel-2 Feature Extraction with Retry Logic
-#'
-#' All bands of `band_key` must be read: a band that cannot be opened fails the attempt (earlier
-#' versions replaced it with an empty band). The image is written under a
-#' temporary name and renamed only after it has been read back. Returns a one-row
-#' tibble (file, status = SUCCESS / EXISTS / ERROR / BROKEN, attempts, message).
-#' @noRd
-process_feature_s2 <- function(ft, area_sentinel2_dir, aoi, exte, reso,
-                               max_retries = 5, http_retries = 10, http_retry_delay = 5,
+# Internal: downloads one Sentinel-2 scene for the area. All bands of `band_key` must be read. The image is written under a
+# temporary name and renamed only after it has been read back. Returns a one-row tibble (file, status, attempts, message);
+# the statuses are explained at download_rounds().
+#
+# The bands (10, 20 and 60 m) are combined into one virtual raster (VRT, at 10 m) and GDAL's warp reads the AOI window from
+# it straight onto the 10 m UTM grid of the AOI (nearest neighbour) and writes the image. This replaced reading the window
+# of each band with terra and reprojecting it with terra::project(), which used most of the time per scene and slowed down
+# sharply with parallel workers (test on Roihu: 8 s -> 59 s per scene with 1 -> 8 workers, while GDAL's warp took 12 -> 21 s
+# for open, read, warp and write together). Where that fails, the window of each band is read by itself (read_bands()),
+# which tells the file that is the problem and why, and the image is made from these windows.
+process_feature_s2 <- function(ft, area_sentinel2_dir, aoi, exte, reso, max_retries = 3, http_retries = 3, http_retry_delay = 2,
                                band_key = c("B01", "B02", "B03", "B04", "B05", "B06",
                                             "B07", "B08", "B8A", "B09", "B11", "B12", "SCL")) {
-
-  # Redeclare locally so the function is self-contained in workers
-  make_vsicurl_url_s2 <- function(base_url) {
-    paste0("/vsicurl", "?pc_url_signing=yes", "&pc_collection=sentinel-2-l2a", "&url=", base_url)
-  }
   Sys.setenv(GDAL_HTTP_MAX_RETRY = http_retries, GDAL_HTTP_RETRY_DELAY = http_retry_delay)
   cloud_gdal_env()
   # terra judges free memory from the whole node, not the job's limit: with many workers each
@@ -956,77 +932,71 @@ process_feature_s2 <- function(ft, area_sentinel2_dir, aoi, exte, reso,
   if (!nzchar(Sys.getenv("GDAL_CACHEMAX"))) Sys.setenv(GDAL_CACHEMAX = "256")
   terra::setGDALconfig("GDAL_CACHEMAX", Sys.getenv("GDAL_CACHEMAX"))
 
-  # Build output file name ---------------------------------------------------
-  # Format: S2A_MSIL2A_T33VWF_20210101_20210101_100031GMT.tif
-  nm <- s2_item_file(ft)
+  nm <- s2_item_file(ft)                                               # S2A_MSIL2A_T33VWF_20210101_20210101_100031GMT.tif
   out <- function(status, attempts, msg = "") {
     dplyr::tibble(file = nm, status = status, attempts = as.integer(attempts), message = substr(msg, 1, 500))
   }
   output_file <- file.path(area_sentinel2_dir, nm)
   if (file.exists(output_file)) return(out("EXISTS", 0))
-  tmp_file <- paste0(output_file, ".part")
-  # --------------------------------------------------------------------------
+  tmp_file <- paste0(output_file, ".part"); vrt <- paste0(tmp_file, ".vrt")
+  on.exit(unlink(c(vrt, tmp_file)), add = TRUE)
 
   # band files in band_key order (taken by asset name; rstac::assets_url() returns unnamed URLs)
   hrefs <- vapply(band_key, function(b) { h <- ft$assets[[b]]$href; if (is.null(h)) NA_character_ else h }, character(1))
   if (anyNA(hrefs)) return(out("BROKEN", 0, paste("bands missing in the catalogue:", paste(band_key[is.na(hrefs)], collapse = ", "))))
-  all_urls <- ifelse(grepl("^https?://", hrefs), make_vsicurl_url_s2(hrefs), hrefs)   # (local paths: tests)
-  vrt <- paste0(tmp_file, ".vrt")
   # target grid: the AOI's UTM grid at 10 m
   t_srs <- if (!is.na(sf::st_crs(aoi)$epsg)) paste0("EPSG:", sf::st_crs(aoi)$epsg) else sf::st_crs(aoi)$wkt
   cut0 <- terra::as.polygons(terra::ext(exte), crs = sf::st_crs(aoi)$wkt)
-  err <- ""
-  prev_bad <- NULL; same_bad <- 0
 
-  for (iii in seq_len(max_retries)) {
-    # The bands (10, 20 and 60 m) are combined into one virtual raster (VRT, at 10 m) and GDAL's
-    # warp reads the AOI window from it straight onto the 10 m UTM grid of the AOI (nearest
-    # neighbour) and writes the image. This replaced reading the window of each band with terra and
-    # reprojecting it with terra::project(), which used most of the time per scene and slowed down
-    # sharply with parallel workers (test on Roihu: 8 s -> 59 s per scene with 1 -> 8 workers, while
-    # GDAL's warp took 12 -> 21 s for open, read, warp and write together).
-    e <- try({
-      unlink(c(vrt, tmp_file))
-      sf::gdal_utils("buildvrt", source = all_urls, destination = vrt, quiet = TRUE,
-                     options = c("-separate", "-resolution", "highest", "-srcnodata", "0", "-vrtnodata", "0"))
-      x <- readLines(vrt)
-      # a band file that could not be opened is left out of the VRT (with a warning)
-      present <- vapply(hrefs, function(h) any(grepl(basename(h), x, fixed = TRUE)), logical(1))
-      bad <- which(!present)
-      if (length(bad)) {
-        same_bad <- if (identical(bad, prev_bad)) same_bad + 1 else 1
-        prev_bad <- bad
-        stop("cannot open ", paste(band_key[bad], collapse = ", "))
-      }
-      prev_bad <- NULL; same_bad <- 0
-      # band names (GDAL band descriptions, which terra reads as layer names)
-      bi <- grep("<VRTRasterBand", x)
-      for (k in rev(seq_along(bi))) x <- append(x, paste0("    <Description>", band_key[k], "</Description>"), after = bi[k])
-      writeLines(x, vrt)
-      # a tile whose data do not reach the AOI: nothing to download (not an error, not retried)
-      rv <- terra::rast(vrt)
-      if (is.null(terra::intersect(terra::ext(rv), terra::ext(terra::project(cut0, terra::crs(rv)))))) stop("NO_OVERLAP")
-      sf::gdal_utils("warp", vrt, tmp_file, quiet = TRUE,
-                     options = c("-t_srs", t_srs, "-te", exte[1], exte[3], exte[2], exte[4],
-                                 "-tr", reso, reso, "-r", "near", "-ot", "UInt16", "-dstnodata", "0",
-                                 "-of", "GTiff", "-co", "COMPRESS=LZW", "-co", "TILED=YES", "-overwrite"))
-      chk <- terra::rast(tmp_file)
-      if (terra::nlyr(chk) != length(band_key)) stop("written image has missing bands")
-      if (!identical(names(chk), band_key)) stop("unexpected band names in the written image")
-      invisible(terra::global(chk[["B04"]], "notNA"))
-      if (!file.rename(tmp_file, output_file)) stop("could not rename ", tmp_file)
-    }, silent = TRUE)
-    unlink(vrt)
-    if (!inherits(e, "try-error")) return(out("SUCCESS", iii))
-    err <- trimws(as.character(e))
-    unlink(tmp_file)
-    if (grepl("NO_OVERLAP", err)) return(out("NO_OVERLAP", iii, "the tile does not reach the AOI"))
-    # the same band(s) failing to open in 3 attempts in a row while the others open: probably a
-    # damaged file on the server; given up as BROKEN instead of being retried for minutes
-    if (length(prev_bad) && length(prev_bad) < length(band_key) && same_bad >= 3) return(out("BROKEN", iii, err))
-    if (iii < max_retries) Sys.sleep(min(300, 5 * 2^(iii - 1)) * stats::runif(1, 0.75, 1.25))
+  make_image <- function(files) gdal_try({
+    unlink(c(vrt, tmp_file))
+    sf::gdal_utils("buildvrt", source = unname(files), destination = vrt, quiet = TRUE,
+                   options = c("-separate", "-resolution", "highest", "-srcnodata", "0", "-vrtnodata", "0"))
+    check_vrt(vrt, files)
+    # band names (GDAL band descriptions, which terra reads as layer names)
+    x <- readLines(vrt); bi <- grep("<VRTRasterBand", x)
+    for (k in rev(seq_along(bi))) x <- append(x, paste0("    <Description>", band_key[k], "</Description>"), after = bi[k])
+    writeLines(x, vrt)
+    # a tile whose data do not reach the AOI: nothing to download (not an error, not retried)
+    rv <- terra::rast(vrt)
+    if (is.null(terra::intersect(terra::ext(rv), terra::ext(terra::project(cut0, terra::crs(rv)))))) stop("NO_OVERLAP")
+    sf::gdal_utils("warp", vrt, tmp_file, quiet = TRUE,
+                   options = c("-t_srs", t_srs, "-te", exte[1], exte[3], exte[2], exte[4],
+                               "-tr", reso, reso, "-r", "near", "-ot", "UInt16", "-dstnodata", "0",
+                               "-of", "GTiff", "-co", "COMPRESS=LZW", "-co", "TILED=YES", "-overwrite"))
+    chk <- terra::rast(tmp_file)
+    if (terra::nlyr(chk) != length(band_key)) stop("written image has missing bands")
+    if (!identical(names(chk), band_key)) stop("unexpected band names in the written image")
+    invisible(terra::global(chk[["B04"]], "notNA"))
+    if (!file.rename(tmp_file, output_file)) stop("could not rename ", tmp_file)
+    TRUE
+  })
+
+  e <- make_image(signed_vsicurl(hrefs, "sentinel-2-l2a"))
+  if (!is_failure(e)) return(out("SUCCESS", 1))
+  if (grepl("NO_OVERLAP", e)) return(out("NO_OVERLAP", 1, "the tile does not reach the AOI"))
+  if (!can_write(area_sentinel2_dir)) return(out("DISK", 1, short_message(e, 500)))
+
+  # band by band: a window a little larger than the area
+  forget_files(signed_vsicurl(hrefs, "sentinel-2-l2a"))
+  window <- function(address, k) {
+    r <- terra::rast(address)
+    x <- terra::crop(r, terra::ext(terra::project(cut0, terra::crs(r))) + 120, snap = "out")
+    if (!terra::hasValues(x)) stop("no values could be read")
+    x
   }
-  out("ERROR", max_retries, err)
+  got <- read_bands(hrefs, "sentinel-2-l2a", window, max_tries = max_retries, tmp = paste0(output_file, ".whole.part"))
+  if (got$status != "OK") return(out(got$status, got$attempts + 1L, got$message))
+  dir <- paste0(output_file, ".bands.part"); dir.create(dir, showWarnings = FALSE)
+  on.exit(unlink(dir, recursive = TRUE), add = TRUE)
+  files <- file.path(dir, paste0(band_key, ".tif"))
+  e <- gdal_try({
+    for (k in seq_along(files)) terra::writeRaster(got$bands[[k]], files[k], datatype = "INT2U", NAflag = 0)
+    TRUE
+  })
+  if (!is_failure(e)) e <- make_image(files)
+  if (!is_failure(e)) return(out("SUCCESS", got$attempts + 1L, got$message))
+  out(if (can_write(area_sentinel2_dir)) "ERROR" else "DISK", got$attempts + 1L, short_message(e, 500))
 }
 
 # Internal Function to calculate cloud and fill coverage within Sentinel-2 rasters.

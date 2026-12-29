@@ -18,11 +18,13 @@ extract_landsat(
   workers = 1,
   data_source = "rstac",
   force = FALSE,
-  max_retries = 5,
+  max_retries = 3,
   retry_rounds = 2,
   retry_wait = 60,
-  http_retries = 10,
-  http_retry_delay = 5,
+  max_wait = getOption("snowman.max_wait", 60),
+  max_failed = 0.05,
+  http_retries = 3,
+  http_retry_delay = 2,
   process_workers = NULL,
   screen_res = 120,
   screen_workers = NULL,
@@ -67,14 +69,24 @@ workers than cores helps (e.g. twice the cores).}
 
 \item{force}{Logical, if TRUE deletes all previously downloaded imagery and the scene tables.}
 
-\item{max_retries}{Attempts per scene within one round (default 5), with waits of about 5, 10, 20, 40 s.}
+\item{max_retries}{Attempts per scene within one round when the archive is busy (default 3, with waits of about 5
+and 10 s).}
 
-\item{retry_rounds}{Further rounds for scenes that failed in all their attempts (default 2).}
+\item{retry_rounds}{Further rounds for scenes that failed because of the archive or for an unknown reason (default
+2). While many scenes are missing and every round brings some of them, there are up to 10.}
 
-\item{retry_wait}{Pause in seconds before retry round k is \code{k * retry_wait} (default 60).}
+\item{retry_wait}{First pause in seconds when the run waits for the archive (default 60). Each further pause is twice
+as long, up to 5 minutes.}
 
-\item{http_retries, http_retry_delay}{GDAL's own retries of failed HTTP requests and the initial
-delay in seconds (GDAL_HTTP_MAX_RETRY, GDAL_HTTP_RETRY_DELAY).}
+\item{max_wait}{Longest time in minutes that the run waits for the archive in all (default 60, or
+\code{getOption("snowman.max_wait")}).}
+
+\item{max_failed}{Share of the site's scenes that may be missing at the end (default 0.05; up to 5 scenes are always
+accepted). With more, the function stops after the scene table has been written; the next call goes on with the
+missing scenes. 1: never stop because of missing scenes.}
+
+\item{http_retries, http_retry_delay}{GDAL's own repetitions of a refused request (default 3) and the first
+delay in seconds (default 2; GDAL_HTTP_MAX_RETRY, GDAL_HTTP_RETRY_DELAY).}
 
 \item{process_workers}{Number of workers for checking the images and the coverages after the
 download, which are CPU- and memory-bound. NULL (default): \code{workers}, but at most the cores
@@ -97,7 +109,7 @@ for these short-lived files.}
 \value{
 A tibble containing the metadata of all usable Landsat scenes of the site (the content
 of \code{lss_final.csv}), or NULL if there are none. Scenes that could not be downloaded in this run
-are in \code{attr(result, "failed")}.
+are in \code{attr(result, "failed")}, with the reason (\code{status}, \code{message}).
 }
 \description{
 This function extracts Landsat imagery that fulfills the specified arguments.
@@ -105,12 +117,22 @@ It processes the area of interest (AOI), transforms coordinates, and downloads
 the relevant Landsat scenes.
 }
 \details{
-Downloads are robust to temporary throttling by the Planetary Computer: GDAL
-retries failed HTTP requests (\code{http_retries}), each scene is attempted up to
-\code{max_retries} times with growing waits, and scenes that still fail are retried
-in up to \code{retry_rounds} further rounds. Every scene's outcome is appended to
-\code{imagery/download_log.csv}; scenes that could not be downloaded are reported
-in a warning and attempted again when the function is run again.
+When a scene cannot be downloaded, the archive (Microsoft Planetary Computer) is asked for the reason, and
+only a busy archive or a lost connection is waited for:
+\itemize{
+\item A file that is missing or damaged on the server is given up at once (\code{BROKEN}). It is called damaged only
+after the whole file has been downloaded and cannot be read from the disk either.
+\item A few scenes that fail because the archive is busy (\code{NETWORK}) hold up nothing. They are tried again at the
+end, in up to \code{retry_rounds} further rounds.
+\item When many scenes in a row fail like that, the run waits until the archive answers again, at most
+\code{max_wait} minutes in all, and goes on with fewer workers if the archive refuses so many requests at once.
+\item When images cannot be written (full disk or quota), or nothing works although the archive answers, the function
+stops at once and says why.
+\item When more than \code{max_failed} of the site's scenes are missing at the end, the function stops after it has saved what
+came, so that no analysis goes on with an incomplete series unnoticed.
+}
+Every scene's outcome is appended to \code{imagery/download_log.csv}. Missing scenes are tried again when the
+function is run again.
 
 The function can be re-run to update a site (e.g. with a later \code{end_date}): it
 downloads only scenes that are not yet known. Known scenes are images on disk,

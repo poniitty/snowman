@@ -1,55 +1,12 @@
 # ==========================================================================
-# Internal helpers shared by extract_landsat() and extract_sentinel2():
-# STAC searches with retries, bookkeeping of known scenes, download rounds with
-# retries, and the download log.
+# Internal helpers shared by extract_landsat() and extract_sentinel2(): bookkeeping of known scenes, the downloads
+# with their retries, the download log, the elevation model and the clear-sky check. How the archive is asked and
+# waited for is in archive.R.
 #
 # Scenes are identified by a "scene group": satellite + orbit unit (Landsat WRS
 # path / Sentinel-2 MGRS tile) + acquisition date. Same-date images of one group
 # are mosaicked into one file, so a group corresponds to one output image.
 # ==========================================================================
-
-# Internal: wait before a retry, growing exponentially, with jitter so that many
-# parallel workers do not retry at the same moment.
-backoff_wait <- function(attempt, base = 5, cap = 300) {
-  Sys.sleep(min(cap, base * 2^(attempt - 1)) * stats::runif(1, 0.75, 1.25))
-}
-
-# Internal: run a STAC request (a function without arguments) with retries.
-# Rate-limited or failed requests are retried with growing waits; the last error
-# is raised, so a failed search stops the function instead of returning nothing.
-stac_with_retry <- function(request, max_retries = 6, label = "STAC request") {
-  for (i in seq_len(max_retries)) {
-    res <- try(request(), silent = TRUE)
-    if (!inherits(res, "try-error")) return(res)
-    if (i == max_retries) stop(label, " failed after ", max_retries, " attempts: ", as.character(res))
-    message(label, " failed (attempt ", i, "), retrying: ", trimws(as.character(res)))
-    backoff_wait(i, base = 10)
-  }
-}
-
-# Internal: STAC search over the whole period, following the API's paging
-# (no limit of 1000 items).
-stac_search_all <- function(collection, aoi, start_date, end_date, max_retries = 6) {
-  s_obj <- rstac::stac("https://planetarycomputer.microsoft.com/api/stac/v1/")
-  bb <- sf::st_bbox(sf::st_transform(aoi, 4326))
-  stac_with_retry(function() {
-    s_obj %>%
-      rstac::stac_search(collections = collection, bbox = as.numeric(bb),
-                         datetime = stac_datetime(start_date, end_date), limit = 1000) %>%
-      rstac::get_request() %>%
-      rstac::items_fetch(progress = FALSE)
-  }, max_retries = max_retries, label = paste("STAC search", collection))
-}
-
-# Internal: does the image archive answer? One small request, tried twice. stac_with_retry() goes on for five minutes,
-# which is right for a busy archive, but not once per scene on a computer without a connection.
-archive_reachable <- function(wait = 5) {
-  ask <- function() tryCatch({
-    rstac::get_request(rstac::stac("https://planetarycomputer.microsoft.com/api/stac/v1/"))
-    TRUE
-  }, error = function(e) FALSE)
-  ask() || { Sys.sleep(wait); ask() }
-}
 
 # Internal: areas (m2) of geometries in degrees, measured in the projected CRS `crs` (the site's UTM zone).
 # sf::st_area() measures degrees with the package lwgeom while s2 is switched off, as it is where the footprints
@@ -108,107 +65,109 @@ known_groups <- function(image_dir, final_csv, rejected_csv, sensor) {
   unique(stats::na.omit(group_from_file(f, sensor)))
 }
 
-# Internal: download features in parallel, then retry the failed ones in further
-# rounds after a pause (throttling is usually temporary). FUN returns a one-row
-# tibble (file, status, attempts, message) per feature. Scenes with a damaged band
-# on the server (status BROKEN) are not retried in further rounds.
-#
-# Each round runs in batches of a few scenes per worker, with a progress message per batch. A worker
-# that dies (a crash in GDAL/curl, killed from outside, a lost socket) is not an error that FUN can
-# catch: future_lapply() then gives up on its whole call. With batches only that batch is lost: its
-# scenes count as failed for this round, the workers are restarted (explicitly, with the same number
-# of workers, and the restart is reported) and the round goes on with the next batch. Scenes already
-# written return EXISTS at once in a later round, so nothing downloaded is lost. After
-# `max_worker_failures` lost batches in a row the rest of the run goes on with half the workers.
-# `file_fun` (feature -> file name) names the scenes of a lost batch in the result.
-download_rounds <- function(features, FUN, fun_args, retry_rounds = 2, retry_wait = 60,
-                            packages = c("sf", "terra", "stringr", "rstac"), file_fun = NULL,
-                            per_worker = 4, max_worker_failures = 3) {
-  empty <- dplyr::tibble(file = character(0), status = character(0), attempts = integer(0),
-                         message = character(0), round = integer(0))
-  if (!length(features)) return(empty)
-  name_of <- function(i) {
-    if (is.null(file_fun)) return(NA_character_)
-    tryCatch(as.character(file_fun(features[[i]])), error = function(e) NA_character_)
+# Internal: downloads the scenes `features` in parallel. FUN(feature, ...) returns a one-row tibble (file, status, attempts,
+# message); its status decides what happens next:
+#   SUCCESS, EXISTS, NO_OVERLAP   done
+#   BROKEN    missing or damaged on the server: not tried again in this run, and nothing waits for it
+#   NETWORK   the archive was busy or out of reach: tried again in a further round
+#   ERROR     another reason, also a worker that died: tried again in a further round
+#   DISK      images cannot be written here: the run stops
+# A few failures are normal and hold up nothing: the scenes are tried again at the end. When half of the last scenes
+# failed because of the archive, the whole run waits until it answers again (wait_for_archive()), instead of letting
+# every scene fail; if it happens again at once, the run goes on with half as many workers. There are `retry_rounds`
+# further rounds, and up to 10 as long as many scenes are missing and every round brings some of them. When the time that
+# `watch` allows for waiting is used up, the run ends; the scenes that were not tried get the status NETWORK.
+# file_fun, href_fun: feature -> name of its image, address of one of its files. n_known: scenes that the site has already, and
+# max_failed: share of all its scenes, for what counts as many. When none of the first 16 scenes comes although the archive
+# answers, the run stops, because the cause is then a common one; with max_failed = 1 it goes on.
+download_rounds <- function(features, FUN, fun_args, image_dir, file_fun, href_fun, retry_rounds = 2, watch = new_watch(),
+                            n_known = 0, max_failed = 0.05) {
+  n <- length(features)
+  row <- function(i, status, attempts, message) {
+    dplyr::tibble(file = tryCatch(as.character(file_fun(features[[i]])), error = function(e) NA_character_),
+                  status = status, attempts = as.integer(attempts), message = substr(message, 1, 500))
   }
-  n_workers <- future::nbrOfWorkers()
-  restart_workers <- function(n) {
-    ok <- tryCatch({
-      future::plan(future::sequential)                # stops the old workers
-      if (n > 1) start_parallel_plan(n)
-      TRUE
-    }, error = function(e) { message("  could not restart the workers: ", conditionMessage(e)); FALSE })
-    if (!ok || future::nbrOfWorkers() < n) {
-      message("  continuing sequentially")
-      future::plan(future::sequential); n <- 1L
-    } else message("  restarted ", n, " worker(s)")
-    n
+  if (!n) return(dplyr::tibble(file = character(0), status = character(0), attempts = integer(0), message = character(0),
+                               round = integer(0)))
+  res <- vector("list", n); status <- rep(NA_character_, n)
+  good <- c("SUCCESS", "EXISTS", "NO_OVERLAP")
+  recent <- character(0)                     # how the scenes since the last pause ended, in their order
+  busy <- 0L                                 # pauses in a row for an archive that answers, but not to all workers
+  witness <- NULL                            # a file that came: if it does not come now, the archive is the problem
+  round <- 0L; todo <- seq_len(n); t0 <- Sys.time(); t_msg <- t0; done_n <- 0L; waited0 <- watch$waited
+
+  launch <- function(i) {
+    future::future(do.call(FUN, c(list(ft), fun_args)), globals = list(FUN = FUN, ft = features[[i]], fun_args = fun_args),
+                   packages = c("snowman", "terra", "sf"), seed = TRUE)
   }
-  run_batch <- function(idx) {
-    tryCatch(
-      dplyr::bind_rows(do.call(future.apply::future_lapply,
-                               c(list(X = features[idx], FUN = FUN), fun_args,
-                                 list(future.packages = packages, future.seed = TRUE, future.scheduling = 1)))),
-      error = function(e) e)
-  }
-  out <- list()
-  todo <- seq_along(features)
-  fails_in_row <- 0L
-  for (round in 0:retry_rounds) {
-    if (!length(todo)) break
-    if (round > 0) {
-      message(length(todo), " scene(s) failed; waiting ", retry_wait * round,
-              " s before retry round ", round, " of ", retry_rounds)
-      Sys.sleep(retry_wait * round)
+  done <- function(i, v) {
+    if (inherits(v, "error")) {
+      why <- strsplit(conditionMessage(v), "\n")[[1]][1]
+      if (inherits(v, "FutureError")) message("  a parallel worker stopped (", substr(why, 1, 200), "); its scene is tried again later")
+      v <- row(i, "ERROR", 1L, if (inherits(v, "FutureError")) paste("worker stopped:", why) else why)
     }
-    bsize <- max(1L, n_workers * per_worker)
-    batches <- split(todo, ceiling(seq_along(todo) / bsize))
-    t0 <- Sys.time(); done <- 0L; n_ok <- 0L
-    res_round <- list()
-    for (bi in seq_along(batches)) {
-      idx <- batches[[bi]]
-      res <- run_batch(idx)
-      if (inherits(res, "error")) {
-        msg <- strsplit(conditionMessage(res), "\n")[[1]][1]
-        message("A parallel worker stopped in batch ", bi, " of ", length(batches), " (", substr(msg, 1, 300),
-                "); its ", length(idx), " scene(s) are tried again later (downloaded scenes are kept).")
-        res <- dplyr::tibble(file = vapply(idx, name_of, character(1)), status = "ERROR",
-                             attempts = 0L, message = substr(paste("worker stopped:", msg), 1, 500))
-        fails_in_row <- fails_in_row + 1L
-        if (fails_in_row >= max_worker_failures && n_workers > 1) {
-          n_workers <- max(1L, n_workers %/% 2L)
-          message("  ", fails_in_row, " batches lost in a row: going on with ", n_workers, " worker(s)")
-          fails_in_row <- 0L
-        }
-        n_workers <- restart_workers(n_workers)
-        bsize_new <- max(1L, n_workers * per_worker)
-        if (bsize_new != bsize && bi < length(batches)) {     # re-split what is left of the round
-          rest <- unlist(batches[(bi + 1):length(batches)])
-          batches <- c(batches[seq_len(bi)], split(rest, ceiling(seq_along(rest) / bsize_new)))
-          bsize <- bsize_new
-        }
-      } else {
-        fails_in_row <- 0L
-      }
-      res$feature <- idx
-      res_round[[length(res_round) + 1]] <- res
-      done <- done + length(idx); n_ok <- n_ok + sum(res$status %in% c("SUCCESS", "EXISTS"))
-      if (length(batches) > 1) {
-        el <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
-        message(sprintf("  round %d: %d of %d scene(s) done (%d ok), %.1f min, about %.0f min left", round, done,
-                        length(todo), n_ok, el, el / done * (length(todo) - done)))
+    v$round <- round
+    res[[i]] <<- v; status[i] <<- v$status; recent <<- c(recent, v$status); done_n <<- done_n + 1L
+    if (v$status == "SUCCESS") {
+      witness <<- tryCatch(href_fun(features[[i]]), error = function(e) witness)
+      if (length(recent) >= 4 * future::nbrOfWorkers() && !any(utils::tail(recent, 4 * future::nbrOfWorkers()) == "NETWORK")) {
+        calm_down(watch); busy <<- 0L
       }
     }
-    res <- dplyr::bind_rows(res_round)
-    res$round <- round
-    out[[length(out) + 1]] <- res
-    todo <- res$feature[res$status == "ERROR"]
+    now <- Sys.time()
+    if (as.numeric(difftime(now, t_msg, units = "secs")) >= 60) {
+      t_msg <<- now; el <- as.numeric(difftime(now, t0, units = "mins")) - (watch$waited - waited0) / 60
+      message(sprintf("  %d of %d scene(s) done (%d ok), %.1f min, about %.0f min left", done_n, length(todo),
+                      sum(status[todo] %in% good), as.numeric(difftime(now, t0, units = "mins")), el / done_n * (length(todo) - done_n)))
+    }
   }
-  res <- dplyr::bind_rows(out)
-  # one row per scene: its last attempt (by feature, as a lost batch may not know the file names)
-  res <- res %>% dplyr::group_by(feature) %>% dplyr::slice_tail(n = 1) %>% dplyr::ungroup()
-  res$feature <- NULL
-  res
+  many_fail <- function() {
+    x <- utils::tail(recent, max(4L, 2L * future::nbrOfWorkers())) == "NETWORK"
+    sum(x) >= 3 && mean(x) >= 0.5
+  }
+  nothing_works <- function() max_failed < 1 && round == 0L && length(recent) >= 16 && all(status[!is.na(status)] %in% c("ERROR", "BROKEN"))
+  hold <- function() any(recent == "DISK") || many_fail() || nothing_works()
+  resume <- function() {
+    if (any(status %in% "DISK"))
+      stop("Images cannot be written to ", image_dir, ": the disk is full, the quota is used up or the folder is write-protected. ",
+           "The images downloaded until now are kept: when there is space again, the same call goes on from them.", call. = FALSE)
+    if (nothing_works()) {
+      m <- vapply(res[!is.na(status)], function(r) sub("^[^:]*_(SR|ST|QA|B[0-9])[^:]*: ", "", r$message), "")
+      stop("None of the first ", length(m), " scenes could be downloaded, although the archive answers, so the others are not tried. The ",
+           "most common reason: ", names(sort(table(m), decreasing = TRUE))[1], call. = FALSE)
+    }
+    ask <- if (is.null(witness)) tryCatch(href_fun(features[[which(status == "NETWORK")[1]]]), error = function(e) stac_url()) else witness
+    answers <- archive_answer(ask)$state != "network"
+    if (!wait_for_archive(watch, ask, busy = answers)) return(FALSE)
+    busy <<- if (answers) busy + 1L else 0L
+    k <- future::nbrOfWorkers()
+    if (busy >= 2L && k > 1L) {
+      message("  going on with ", k %/% 2L, " instead of ", k, " workers")
+      restart_workers(k %/% 2L); busy <<- 0L
+    }
+    recent <<- character(0)
+    TRUE
+  }
+
+  repeat {
+    rest <- run_pool(todo, launch, done, hold, resume)
+    for (i in rest) { res[[i]] <- row(i, "NETWORK", 0L, "not tried: the archive was busy or out of reach"); res[[i]]$round <- round; status[i] <- "NETWORK" }
+    again <- which(status %in% c("NETWORK", "ERROR"))
+    if (round > 0L) message("  ", length(todo) - length(again), " of ", length(todo), " came this time")
+    if (length(rest)) { message("  The archive did not come back in ", in_words(watch$waited), " of waiting: the downloads end here"); break }
+    if (!length(again)) break
+    many <- length(again) > max(5, max_failed * (n_known + n))
+    if (round >= retry_rounds && !(many && length(again) < length(todo) && round < 10L)) break
+    round <- round + 1L
+    # Time has passed for the scenes that failed early, so the first new attempt follows at once if the archive answers
+    if (any(status[again] == "NETWORK")) {
+      ask <- if (is.null(witness)) href_fun(features[[again[status[again] == "NETWORK"][1]]]) else witness
+      if (!wait_for_archive(watch, ask, busy = round > 1L)) break
+    }
+    message(length(again), " scene(s) are tried again")
+    todo <- again; recent <- character(0); done_n <- 0L; t0 <- Sys.time(); waited0 <- watch$waited
+  }
+  dplyr::bind_rows(res)
 }
 
 # Internal: append the outcome of this run's downloads to <image_dir>/download_log.csv
@@ -220,16 +179,46 @@ write_download_log <- function(res, image_dir) {
   invisible(NULL)
 }
 
-# Internal: summary message (and warning for failures) after the downloads
+# Internal: log rows of scenes that were not tried, because the archive did not come back during the clear-sky check
+not_tried <- function(features, file_fun, watch) {
+  message("The archive did not come back in ", in_words(watch$waited), " of waiting: ", length(features), " scene(s) are not tried in this run")
+  dplyr::tibble(file = vapply(features, file_fun, ""), status = "NETWORK", attempts = 0L,
+                message = "not tried: the archive was busy or out of reach", round = 0L)
+}
+
+# Internal: the statuses of scenes that are missing although they were asked for
+failed_status <- c("BROKEN", "NETWORK", "ERROR")
+
+# Internal: summary message after the downloads. A few scenes that did not come are normal, so no warning.
 report_downloads <- function(res, n_known, image_dir) {
-  if (is.null(res)) res <- dplyr::tibble(status = character(0))
-  n_ok <- sum(res$status %in% c("SUCCESS", "EXISTS")); n_err <- sum(res$status == "ERROR")
-  n_broken <- sum(res$status == "BROKEN")
-  message("Scenes: ", n_known, " known from earlier runs, ", n_ok, " downloaded, ", n_err, " failed",
-          if (n_broken) paste0(", ", n_broken, " with a damaged band on the server") else "")
-  if (n_err + n_broken > 0)
-    warning(n_err + n_broken, " scene(s) could not be downloaded (see ", file.path(image_dir, "download_log.csv"),
-            "). They are attempted again when the function is run again.", call. = FALSE)
+  n <- function(s) sum(res$status %in% s)
+  bad <- c("missing or damaged on the server" = n("BROKEN"), "not reached (busy archive or no connection)" = n("NETWORK"),
+           "failed for another reason" = n("ERROR"))
+  bad <- bad[bad > 0]
+  message("Scenes: ", n_known, " known from earlier runs, ", n(c("SUCCESS", "EXISTS")), " downloaded",
+          if (length(bad)) paste0(", ", paste(bad, names(bad), collapse = ", "), " (see ", file.path(image_dir, "download_log.csv"),
+                                  "; tried again at the next run)"))
+  invisible(NULL)
+}
+
+# Internal: stops when so many scenes did not come that the site should not be used as it is: more than `max_failed` (a share) of
+# all its scenes, and more than 5. Called after the scene table has been written, so that the next call goes on from there.
+stop_if_many_failed <- function(res, n_known, max_failed, image_dir) {
+  if (is.null(res)) return(invisible(NULL))
+  lost <- res[res$status %in% failed_status, ]; total <- n_known + sum(res$status != "NO_OVERLAP")
+  if (nrow(lost) <= max(5, max_failed * total)) return(invisible(NULL))
+  what <- c(NETWORK = "not reached, because the archive was busy or there was no connection", BROKEN = "missing or damaged on the server",
+            ERROR = "failed for another reason")
+  parts <- vapply(intersect(names(what), lost$status), function(k) {
+    m <- lost$message[lost$status == k & !grepl("^not tried", lost$message)]
+    paste0(sum(lost$status == k), " ", what[[k]],
+           if (k != "BROKEN" && length(m)) paste0(" (last message: ", short_message(sub("^[^ ]*_[^ ]*: ", "", m[length(m)]), 160), ")"))
+  }, "")
+  stop(nrow(lost), " of ", total, " scenes (", round(100 * nrow(lost) / total), " %) could not be downloaded: ", paste(parts, collapse = "; "),
+       ". All other scenes are kept and are in the scene table. ",
+       if (any(lost$status != "BROKEN")) paste0("Call the function again to go on with the missing ones", if (any(lost$status == "NETWORK"))
+         ", later if the archive is busy", ". "), "With max_failed = 1 it goes on without them. Every message: ",
+       file.path(image_dir, "download_log.csv"), call. = FALSE)
 }
 
 # Internal: catalogue cloud filter at the level of acquisitions. An acquisition (one satellite pass:
@@ -256,7 +245,8 @@ cloud_pass_acq <- function(features, acq_key, minclouds) {
 # were rejected because they do not reach the AOI (empty, no cloud value) do not close an
 # acquisition; they stay excluded tile by tile.
 # acq_of: function(files) -> acquisition keys in the form the STAC search builds from the items.
-closed_acquisitions <- function(image_dir, final_csv, rejected_csv, acq_of, fill_tol = 0.005) {
+# coverages: function(files) -> fill proportions, for images that are not in the scene table yet (of a run that ended early)
+closed_acquisitions <- function(image_dir, final_csv, rejected_csv, acq_of, fill_tol = 0.005, coverages = NULL) {
   rd <- function(f) {
     p <- file.path(image_dir, f)
     if (file.exists(p)) readr::read_csv(p, show_col_types = FALSE, col_types = readr::cols(.default = "c")) else NULL
@@ -274,6 +264,8 @@ closed_acquisitions <- function(image_dir, final_csv, rejected_csv, acq_of, fill
   fill <- if (!is.null(fin) && "fill_proportion" %in% names(fin)) {
     suppressWarnings(as.numeric(fin$fill_proportion))[match(files, fin$file)]
   } else rep(NA_real_, length(files))
+  fresh <- which(files %in% on_disk & !files %in% c(fin$file, rejected))
+  if (length(fresh) && !is.null(coverages)) fill[fresh] <- coverages(files[fresh])
   open <- files %in% on_disk & !files %in% rejected & !is.na(fill) & fill >= fill_tol
   # images that locate_landsat() moved or corrected: new rows at the nominal place must not be joined with them
   if (!is.null(fin) && "geo_status" %in% names(fin)) {
@@ -284,6 +276,34 @@ closed_acquisitions <- function(image_dir, final_csv, rejected_csv, acq_of, fill
   }
   a <- acq_of(files)
   unique(stats::na.omit(a[!open]))
+}
+
+# Internal: share of the area without data in image files, read in parallel on the workers of the current plan (NA: cannot be read)
+fill_of_images <- function(files, image_dir, coverages) {
+  message("Reading ", length(files), " image(s) of a run that ended before its scene table was written")
+  x <- dplyr::bind_rows(future.apply::future_lapply(files, coverages, image_dir = image_dir, future.seed = TRUE,
+                                                    future.packages = c("terra", "dplyr"), future.scheduling = 5))
+  x$fill_proportion[match(files, x$file)]
+}
+
+# Internal: catalogue data (text columns, as in lss.csv) of the items whose image is among `files`; `item`: their number
+item_meta <- function(features, file_fun, files) {
+  f <- vapply(features, file_fun, "")
+  i <- which(f %in% files & !duplicated(f))
+  text <- function(nm) vapply(features[i], function(x) { v <- x$properties[[nm]]; if (is.null(v) || !length(v)) NA_character_ else as.character(v[[1]]) }, "")
+  dplyr::tibble(id = as.character(i), file = f[i], DATE_ACQUIRED = substr(text("datetime"), 1, 10), CLOUD_COVER = text("eo:cloud_cover"),
+                SUN_ELEVATION = text("view:sun_elevation"), item = i)
+}
+
+# Internal: fills empty cells of the columns `cols` of a scene table (text columns, or NULL) from `meta`, by file name
+fill_from_meta <- function(tbl, meta, cols) {
+  if (is.null(tbl) || is.null(meta) || !nrow(tbl) || !nrow(meta)) return(tbl)
+  k <- match(tbl$file, meta$file)
+  for (v in intersect(cols, intersect(names(tbl), names(meta)))) {
+    i <- which(is.na(tbl[[v]]) & !is.na(meta[[v]][k]))
+    if (length(i)) tbl[[v]][i] <- as.character(meta[[v]][k[i]])
+  }
+  tbl
 }
 
 # Internal: images of earlier runs that are mosaicked again with new tiles of the same acquisition.
@@ -324,23 +344,24 @@ download_dem30 <- function(te, crs_wkt, tmp_dir, collection = "cop-dem-glo-30") 
   box <- sf::st_as_sfc(sf::st_bbox(c(xmin = te[[1]], ymin = te[[2]], xmax = te[[3]], ymax = te[[4]]),
                                    crs = sf::st_crs(crs_wkt)))
   bb <- as.numeric(sf::st_bbox(sf::st_transform(box, 4326)))
-  s_obj <- rstac::stac("https://planetarycomputer.microsoft.com/api/stac/v1/")
   it_obj <- stac_with_retry(function() {
-    s_obj %>% rstac::stac_search(collections = collection, bbox = bb, limit = 1000) %>% rstac::get_request()
-  }, label = paste("STAC search", collection))
-  urls <- unique(unlist(lapply(it_obj$features, function(ft) {
-    u <- make_vsicurl_url_dem(sort(rstac::assets_url(ft)), collection)
-    u[endsWith(u, pattern)]
-  })))
-  if (length(urls) == 0) stop("No ", collection, " tiles found for the area")
+    rstac::stac(stac_url()) %>% rstac::stac_search(collections = collection, bbox = bb, limit = 1000) %>% rstac::get_request()
+  }, label = paste("The search in the catalogue", collection))
+  hrefs <- unique(unlist(lapply(it_obj$features, function(ft) { u <- sort(rstac::assets_url(ft)); u[endsWith(u, pattern)] })))
+  if (length(hrefs) == 0) stop("No ", collection, " tiles found for the area")
   vrt_file <- tempfile("dem_", tmp_dir, ".vrt"); dem_file <- tempfile("dem_", tmp_dir, ".tif")
   on.exit(unlink(c(vrt_file, dem_file)), add = TRUE)
-  # "-resolution highest": tiles north of 50 N (Copernicus) / 60 N (ALOS) have coarser longitude spacing
-  sf::gdal_utils("buildvrt", source = urls, destination = vrt_file,
-                 options = c("-resolution", "highest", "-srcnodata", nodata, "-vrtnodata", nodata))
-  sf::gdal_utils("warp", source = vrt_file, destination = dem_file,
-                 options = c("-t_srs", crs_wkt, "-te", as.character(te), "-tr", c(30, 30),
-                             "-r", "bilinear", "-dstnodata", "-9999", "-overwrite"))
+  # All tiles of the catalogue must be there: one that cannot be read would look like the sea (which has no tiles)
+  read_tiles(hrefs, collection, function(urls) {
+    # "-resolution highest": tiles north of 50 N (Copernicus) / 60 N (ALOS) have coarser longitude spacing
+    sf::gdal_utils("buildvrt", source = urls, destination = vrt_file, quiet = TRUE,
+                   options = c("-resolution", "highest", "-srcnodata", nodata, "-vrtnodata", nodata))
+    check_vrt(vrt_file, urls)
+    sf::gdal_utils("warp", source = vrt_file, destination = dem_file, quiet = TRUE,
+                   options = c("-t_srs", crs_wkt, "-te", as.character(te), "-tr", c(30, 30),
+                               "-r", "bilinear", "-dstnodata", "-9999", "-overwrite"))
+    TRUE
+  }, "The elevation model")
   dem <- terra::rast(dem_file) * 1      # into memory, so the temporary files can be deleted
   dem[dem < -500] <- NA
   for (i in 1:20) {
@@ -409,16 +430,9 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
   }
   read_coarse <- function(u) {
     f <- tempfile(fileext = ".tif"); on.exit(unlink(f), add = TRUE)
-    gdal_msgs <- character(0)
-    withCallingHandlers(sf::gdal_utils("warp", u, f, quiet = TRUE,
+    sf::gdal_utils("warp", u, f, quiet = TRUE,
                    options = c("-t_srs", crs_wkt, "-te", e[1], e[3], e[2], e[4], "-tr", coarse, coarse,
-                               "-r", "near", "-dstnodata", dst_nodata, "-overwrite")),
-      warning = function(w) { gdal_msgs <<- c(gdal_msgs, conditionMessage(w)); invokeRestart("muffleWarning") },
-      error = function(e) {
-        # sf reports only "an error occured": opening the file with terra gives GDAL's reason
-        why <- tryCatch({ terra::rast(u); "the file opens with terra" }, error = function(e2) conditionMessage(e2))
-        stop(paste(c(conditionMessage(e), utils::tail(gdal_msgs, 2), why), collapse = " | "), call. = FALSE)
-      })
+                               "-r", "near", "-dstnodata", dst_nodata, "-overwrite"))
     v <- terra::values(terra::rast(f), mat = FALSE)
     if (check_bits) {
       w <- v[!is.na(v) & v != fill_value]
@@ -426,28 +440,30 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
     }
     v
   }
-  last_err <- NA_character_; n_reads <- 0L; n_fail <- 0L; t_start <- Sys.time()
+  last_err <- NA_character_; state <- NA_character_; n_reads <- 0L; n_fail <- 0L; t_start <- Sys.time()
   run <- function(coarse) {
     if (is.null(coarse)) {
       template <- terra::rast(extent = terra::ext(e), resolution = reso, crs = crs_wkt)
       n <- terra::ncell(template)
     }
+    # one band: read again only when that can help (see read_bands()). NULL if it cannot be read (`state`: NETWORK or BROKEN)
     read1 <- function(u) {
-      for (k in seq_len(max_retries)) {
+      net <- 0L; fails <- 0L
+      repeat {
         n_reads <<- n_reads + 1L
-        v <- try(if (is.null(coarse)) read_full(u, template) else read_coarse(u), silent = TRUE)
-        if (inherits(v, "try-error")) {
-          n_fail <<- n_fail + 1L
-          last_err <<- trimws(as.character(v))
-        }
-        if (!inherits(v, "try-error")) return(cls(v))
-        if (grepl("snowman_overview_not_nearest", as.character(v))) stop("snowman_overview_not_nearest")
+        v <- gdal_try(if (is.null(coarse)) read_full(u, template) else read_coarse(u))
+        if (!is_failure(v)) return(cls(v))
+        if (grepl("snowman_overview_not_nearest", v)) stop("snowman_overview_not_nearest")
+        n_fail <<- n_fail + 1L; last_err <<- short_message(v)
         # a tile that does not reach the AOI at all cannot be cropped: no data, not a failure
-        if (is.null(coarse) && grepl("do not overlap|no overlap|extents do not", as.character(v), ignore.case = TRUE))
-          return(rep(0L, n))
-        if (k < max_retries) Sys.sleep(5 * 2^(k - 1) * stats::runif(1, 0.75, 1.25))
+        if (is.null(coarse) && grepl(no_overlap_text, v, ignore.case = TRUE)) return(rep(0L, n))
+        a <- if (says_network(v)) "network" else archive_answer(sub("^/vsicurl\\?.*&url=", "", u))$state
+        if (a == "network") net <- net + 1L else fails <- fails + 1L
+        if (a == "broken" || fails >= 3L) { state <<- "BROKEN"; return(NULL) }
+        if (net >= max_retries) { state <<- "NETWORK"; return(NULL) }
+        if (a == "network") backoff_wait(net) else if (fails > 1L) nap(2)
+        forget_files(u)
       }
-      NULL
     }
     # tiles in order of their catalogue overlap with the AOI (largest first); reading stops once the AOI
     # is covered with data, so a second row or tile is read only where the first leaves a gap
@@ -456,7 +472,7 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
     for (j in ord) {
       x <- read1(urls[j])
       if (is.null(x)) return(list(ok = FALSE, ids = ids, need = ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_,
-                                  coarse = FALSE, err = last_err))
+                                  coarse = FALSE, err = last_err, state = state))
       if (is.null(covered)) { covered <- rep(FALSE, length(x)); clear <- covered }
       add <- x > 0L & !covered
       if (sum(add) >= max(1, 0.001 * length(x))) {
@@ -479,103 +495,97 @@ screen_one_acquisition <- function(urls, ids, cls, exte, reso, crs_wkt, max_retr
   out
 }
 
-# All acquisitions, in parallel. A pool of `workers` workers (NULL: the current future plan) is kept
-# busy: a new acquisition starts as soon as one is done, so a slow read or a retry holds up only its
-# own worker. The reads wait on the network, not the CPU, so more workers than cores help. A worker
-# that stops leaves its acquisition unscreened (downloaded and checked as before); the pool is
-# restarted, and after three restarts the rest is left unscreened. features: STAC items; acq:
-# acquisition key per item; qa_url: function(item) -> vsicurl URL of its QA band. Returns a data frame
-# per acquisition (acq, ok, fill, cloud, clear) with attribute "need": ids of the tiles needed.
+# All acquisitions, in parallel, by a pool of `workers` workers (NULL: the current future plan). The reads wait on the network,
+# not the CPU, so more workers than cores help. When many reads in a row fail because of the archive, the run waits for it
+# (`rounds$watch`), and the acquisitions that failed are read once more at the end. One that cannot be read stays unscreened
+# (it is downloaded and checked as before). features: STAC items; acq: acquisition key per item; qa_url: function(item) ->
+# vsicurl URL of its QA band. Returns a data frame per acquisition (acq, ok, fill, cloud, clear) with the attributes "need" (ids
+# of the tiles needed) and "gave_up" (TRUE: the archive did not come back, the acquisitions that are not ok were not tried).
 screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt, label = "scene", prio = NULL,
-                                coarse = NULL, fill_value = 1, check_bits = FALSE, workers = NULL, log_file = NULL) {
+                                coarse = NULL, fill_value = 1, check_bits = FALSE, workers = NULL, log_file = NULL,
+                                rounds = list()) {
   ids <- vapply(features, function(x) as.character(x$id), character(1))
   urls <- vapply(features, function(x) tryCatch(qa_url(x), error = function(e) NA_character_), character(1))
   groups <- split(seq_along(features), acq)
   if (is.null(prio)) prio <- rep(0, length(features))
   jobs <- lapply(groups, function(ix) list(urls = urls[ix], ids = ids[ix], prio = prio[ix]))
   if (!is.null(workers) && workers != future::nbrOfWorkers()) {
-    restore <- use_workers(workers)
+    restore <- use_workers(workers, network = TRUE)
     on.exit(restore(), add = TRUE)
   }
-  k <- future::nbrOfWorkers()
+  k <- future::nbrOfWorkers(); watch <- if (is.null(rounds$watch)) new_watch() else rounds$watch
   message("Checking the AOI for clear sky in ", length(jobs), " acquisition(s) (", length(features), " ", label,
           "(s)) from their QA band only", if (!is.null(coarse) && coarse > reso) paste0(", at ", coarse, " m"),
           ", ", k, " worker(s)")
-  unscreened <- function(j) list(ok = FALSE, ids = j$ids, need = j$ids, fill = NA_real_, cloud = NA_real_,
-                                 clear = NA_real_, coarse = FALSE)
-  t0 <- Sys.time(); t_msg <- t0; res <- vector("list", length(jobs))
+  unscreened <- function(j, state = NA_character_, err = NA_character_)
+    list(ok = FALSE, ids = j$ids, need = j$ids, fill = NA_real_, cloud = NA_real_, clear = NA_real_, coarse = FALSE, state = state, err = err)
+  t0 <- Sys.time(); t_msg <- t0; res <- vector("list", length(jobs)); recent <- character(0); ndone <- 0L; stopped <- FALSE
+  sone <- screen_one_acquisition
   # jobs of a few acquisitions each; the globals are given explicitly: letting future search the
   # expression for them took up to seconds per job in RStudio sessions and left the workers idle
-  per_job <- max(1L, min(4L, ceiling(length(jobs) / (8L * k))))
-  chunks <- split(seq_along(jobs), ceiling(seq_along(jobs) / per_job))
-  sone <- screen_one_acquisition
-  pending <- list(); nxt <- 1L; ndone <- 0L; restarts <- 0L
-  launch <- function(ci) {
-    future::future(lapply(js, function(j) sone(j$urls, j$ids, cls, exte, reso, crs_wkt, prio = j$prio, coarse = coarse,
-                                               fill_value = fill_value, check_bits = check_bits)),
-                   globals = list(js = jobs[chunks[[ci]]], sone = sone, cls = cls, exte = exte, reso = reso,
-                                  crs_wkt = crs_wkt, coarse = coarse, fill_value = fill_value, check_bits = check_bits),
-                   packages = c("snowman", "terra", "sf"), seed = TRUE)
-  }
-  store <- function(ci, v) {
-    ix <- chunks[[ci]]
-    if (inherits(v, "error") || length(v) != length(ix)) for (i in ix) res[[i]] <<- unscreened(jobs[[i]])
-    else for (m in seq_along(ix)) res[[ix[m]]] <<- v[[m]]
-    ndone <<- ndone + length(ix)
-  }
-  while (ndone < length(jobs)) {
-    while (length(pending) < k && nxt <= length(chunks)) {
-      f <- tryCatch(launch(nxt), error = function(e) e)
-      if (inherits(f, "error")) store(nxt, f) else pending[[as.character(nxt)]] <- f
-      nxt <- nxt + 1L
+  screen_pass <- function(todo) {
+    per_job <- max(1L, min(4L, ceiling(length(todo) / (8L * k))))
+    chunks <- split(todo, ceiling(seq_along(todo) / per_job))
+    launch <- function(ci) {
+      future::future(lapply(js, function(j) sone(j$urls, j$ids, cls, exte, reso, crs_wkt, prio = j$prio, coarse = coarse,
+                                                 fill_value = fill_value, check_bits = check_bits)),
+                     globals = list(js = jobs[chunks[[ci]]], sone = sone, cls = cls, exte = exte, reso = reso,
+                                    crs_wkt = crs_wkt, coarse = coarse, fill_value = fill_value, check_bits = check_bits),
+                     packages = c("snowman", "terra", "sf"), seed = TRUE)
     }
-    if (!length(pending)) next
-    done <- vapply(pending, future::resolved, logical(1))
-    if (!any(done)) { Sys.sleep(0.05); next }
-    broken <- FALSE
-    for (nm in names(pending)[done]) {
-      v <- tryCatch(future::value(pending[[nm]]), error = function(e) e)
-      broken <- broken || inherits(v, "FutureError")
-      store(as.integer(nm), v)
-      pending[[nm]] <- NULL
+    done <- function(ci, v) {
+      ix <- chunks[[ci]]
+      if (inherits(v, "error") || length(v) != length(ix))
+        v <- lapply(ix, function(i) unscreened(jobs[[i]], "ERROR", if (inherits(v, "error")) short_message(conditionMessage(v)) else NA_character_))
+      for (m in seq_along(ix)) res[[ix[m]]] <<- v[[m]]
+      recent <<- c(recent, vapply(v, function(r) if (isTRUE(r$ok)) "OK" else if (is.null(r$state) || is.na(r$state)) "ERROR" else r$state, ""))
+      ndone <<- ndone + length(ix)
+      x <- utils::tail(recent, 4L * k)
+      if (length(x) >= 4L * k && !any(x == "NETWORK")) calm_down(watch)
+      progress()
     }
-    if (broken) {                                   # a worker stopped: collect the others, restart the pool
-      for (nm in names(pending)) store(as.integer(nm), tryCatch(future::value(pending[[nm]]), error = function(e) e))
-      pending <- list(); restarts <- restarts + 1L
-      if (restarts > 3) {
-        rest <- unlist(chunks[seq.int(nxt, length.out = length(chunks) - nxt + 1L)])
-        message("  workers keep stopping: the remaining ", length(rest), " acquisition(s) are downloaded without the check")
-        for (i in rest) res[[i]] <- unscreened(jobs[[i]])
-        ndone <- length(jobs); break
+    many_fail <- function() { x <- utils::tail(recent, max(4L, 2L * k)) == "NETWORK"; sum(x) >= 3 && mean(x) >= 0.5 }
+    # nothing readable at all, but not because of the archive (URL signing, GDAL settings): stop early and say why, instead of
+    # trying every acquisition; the rest is downloaded as before (where the same error will show)
+    nothing <- function() length(recent) >= 2L * k && length(recent) >= 20L && ndone < length(jobs) && !any(recent %in% c("OK", "NETWORK"))
+    resume <- function() {
+      if (nothing()) {
+        message("  none of the first ", ndone, " acquisitions could be read; the check is stopped. Error: ", common_error())
+        stopped <<- TRUE
+        return(FALSE)
       }
-      message("  a worker stopped: restarting the ", k, " workers")
-      old <- future::plan(); future::plan(future::sequential); future::plan(old)
+      ok <- which(vapply(res, function(r) isTRUE(r$ok), NA))
+      bad <- which(vapply(res, function(r) identical(r$state, "NETWORK"), NA))
+      href <- sub("^/vsicurl\\?.*&url=", "", jobs[[if (length(ok)) ok[length(ok)] else bad[1]]]$urls[1])
+      go <- wait_for_archive(watch, href, busy = archive_answer(href)$state != "network")
+      recent <<- character(0)
+      go
     }
-    # nothing readable at all (network, URL signing, GDAL settings): stop early and say why, instead
-    # of retrying every acquisition; the rest is downloaded as before (where the same error will show)
-    if (ndone >= 2L * k && ndone >= 20L && ndone < length(jobs)) {
-      got <- res[!vapply(res, is.null, logical(1))]
-      if (!any(vapply(got, function(r) isTRUE(r$ok), logical(1)))) {
-        errs <- unique(stats::na.omit(vapply(got, function(r) if (is.null(r$err)) NA_character_ else r$err, character(1))))
-        message("  none of the first ", ndone, " acquisitions could be read; the check is stopped. Error: ",
-                if (length(errs)) substr(errs[1], 1, 400) else "unknown")
-        for (nm in names(pending)) tryCatch(future::value(pending[[nm]]), error = function(e) NULL)
-        for (i in which(vapply(res, is.null, logical(1)))) res[[i]] <- unscreened(jobs[[i]])
-        ndone <- length(jobs); break
-      }
-    }
-    if (as.numeric(difftime(Sys.time(), t_msg, units = "secs")) >= 60 || ndone == length(jobs)) {
-      t_msg <- Sys.time()
-      got <- res[!vapply(res, is.null, logical(1))]
-      secs <- vapply(got, function(r) if (is.null(r$secs)) NA_real_ else r$secs, numeric(1))
-      nfail <- vapply(got, function(r) if (is.null(r$failed_reads)) 0L else as.integer(r$failed_reads), integer(1))
-      message(sprintf("  %d of %d acquisitions checked (%.1f min); per acquisition median %.1f s, max %.0f s; %d with failed reads",
-                      ndone, length(jobs), as.numeric(difftime(Sys.time(), t0, units = "mins")),
-                      stats::median(secs, na.rm = TRUE), suppressWarnings(max(secs, na.rm = TRUE)), sum(nfail > 0)))
-      errs <- stats::na.omit(vapply(got, function(r) if (is.null(r$err)) NA_character_ else r$err, character(1)))
-      if (length(errs)) message("    most common error: ", substr(names(sort(table(errs), decreasing = TRUE))[1], 1, 300))
-    }
+    length(run_pool(seq_along(chunks), launch, done, function() many_fail() || nothing(), resume)) == 0
   }
+  common_error <- function() {
+    e <- unlist(lapply(res, function(r) if (is.null(r$err) || is.na(r$err)) NULL else r$err))
+    if (length(e)) substr(names(sort(table(e), decreasing = TRUE))[1], 1, 300) else "unknown"
+  }
+  progress <- function() {
+    if (as.numeric(difftime(Sys.time(), t_msg, units = "secs")) < 60 && ndone < length(jobs)) return(invisible(NULL))
+    t_msg <<- Sys.time()
+    got <- res[!vapply(res, is.null, logical(1))]
+    secs <- vapply(got, function(r) if (is.null(r$secs)) NA_real_ else r$secs, numeric(1))
+    nfail <- vapply(got, function(r) if (is.null(r$failed_reads)) 0L else as.integer(r$failed_reads), integer(1))
+    message(sprintf("  %d of %d acquisitions checked (%.1f min); per acquisition median %.1f s, max %.0f s; %d with failed reads",
+                    min(ndone, length(jobs)), length(jobs), as.numeric(difftime(Sys.time(), t0, units = "mins")),
+                    stats::median(secs, na.rm = TRUE), suppressWarnings(max(secs, na.rm = TRUE)), sum(nfail > 0)))
+    if (any(nfail > 0)) message("    most common error: ", common_error())
+  }
+  all_done <- screen_pass(seq_along(jobs))
+  again <- which(vapply(res, function(r) !is.null(r) && !isTRUE(r$ok) && r$state %in% c("NETWORK", "ERROR"), NA))
+  if (all_done && length(again)) {
+    message("  ", length(again), " acquisition(s) are read again")
+    recent <- character(0)
+    all_done <- screen_pass(again)
+  }
+  for (i in which(vapply(res, is.null, logical(1)))) res[[i]] <- unscreened(jobs[[i]], if (stopped) "ERROR" else "NETWORK")
   if (!is.null(coarse) && coarse > reso) {
     nf <- sum(vapply(res, function(r) isTRUE(r$ok) && !isTRUE(r$coarse), logical(1)))
     if (nf) message("  ", nf, " acquisition(s) read at full resolution (their overviews are not nearest-neighbour)")
@@ -584,6 +594,7 @@ screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt,
                     fill = vapply(res, `[[`, numeric(1), "fill"), cloud = vapply(res, `[[`, numeric(1), "cloud"),
                     clear = vapply(res, `[[`, numeric(1), "clear"), stringsAsFactors = FALSE)
   attr(out, "need") <- unlist(lapply(res, `[[`, "need"))
+  attr(out, "gave_up") <- !all_done && !stopped
   if (!is.null(log_file)) {
     num <- function(r, k) if (is.null(r[[k]])) NA_real_ else as.numeric(r[[k]])
     lg <- data.frame(acq = names(groups), ok = out$ok, clear = out$clear,
@@ -612,7 +623,15 @@ cloud_gdal_env <- function() {
             GDAL_HTTP_MERGE_CONSECUTIVE_RANGES = "YES",
             GDAL_HTTP_MULTIPLEX = "YES",
             GDAL_HTTP_VERSION = "2",
-            VSI_CACHE = "TRUE")
+            VSI_CACHE = "TRUE",
+            # a server that does not answer, or sends almost nothing for half a minute, counts as out of reach (GDAL's default
+            # is to wait for ever)
+            GDAL_HTTP_CONNECTTIMEOUT = "20",
+            GDAL_HTTP_MAX_RETRY = "3",
+            GDAL_HTTP_RETRY_DELAY = "2",
+            GDAL_HTTP_LOW_SPEED_TIME = "30",
+            GDAL_HTTP_LOW_SPEED_LIMIT = "1000")
+  if (nzchar(Sys.getenv("SNOWMAN_ARCHIVE"))) opts["VSICURL_PC_SAS_TOKEN_URL"] <- archive_url("/api/sas/v1/token/")
   set <- opts[Sys.getenv(names(opts)) == ""]
   if (length(set)) do.call(Sys.setenv, as.list(set))
   invisible(NULL)

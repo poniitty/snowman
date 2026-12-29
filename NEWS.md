@@ -1,3 +1,45 @@
+# snowman 0.4.0 (2026-12-29)
+
+## Failed downloads: the reason decides what happens
+
+* **Only a busy archive or a lost connection is waited for.** When a scene fails, the archive is now asked directly what is
+  wrong with the file, because the error messages do not tell it reliably. This holds for `extract_landsat()`,
+  `extract_sentinel2()` and the downloads of `locate_landsat()` and `repair_landsat_qa()`.
+  - A file that is missing or damaged on the server is given up within seconds (`BROKEN`), and the log names the band. It is called
+    damaged only after the whole file has been downloaded and cannot be read from the disk either; if it can, the scene is saved.
+    Before, such a scene could hold up a run for seven minutes.
+  - A few scenes that fail because of the archive (`NETWORK`) are tried again at the end of the run, without a pause if the archive
+    answers.
+  - When many scenes in a row fail like that, the whole run waits until the archive answers again, at most `max_wait` minutes
+    (default 60), and goes on with fewer workers if it refuses so many requests at once.
+  - The run stops at once when images cannot be written (full disk, quota) or when none of the first 16 scenes comes although the
+    archive answers.
+  - **When more than `max_failed` of the site's scenes (default 5 %, and more than 5 scenes) are missing at the end, the function stops
+    with an error**, after it has saved what came. The same call goes on with the missing scenes; `max_failed = 1` never stops.
+* **A second attempt is a real one.** GDAL remembers for the life of the R process that a file could not be opened, so later attempts
+  failed without asking the server: a scene was lost, or called damaged, because of a single refused request.
+* Connections that hang are given up after 20 to 30 seconds. GDAL waited for them without a limit.
+* The arguments `max_retries`, `http_retries` and `http_retry_delay` have smaller defaults, and `retry_wait` is the first pause while the
+  archive is busy.
+
+## Fixes
+
+* **Elevation and land cover are complete, or the step stops.** When one map tile could not be read, for example because of one refused
+  request, `calc_static_predictors()` (and `calc_predictors_s2()`) went on without it: its part of the area got the elevation 0 or no land
+  cover (`ESALC.tif` = 0), with a warning at most. Such a tile is now read again, and if it does not come, the function stops and names it.
+  In a site made with an earlier version, look for land with the value 0 in `ESALC.tif` or `COPDEM.tif`. If there is any, run
+  `calc_static_predictors()` again, then `calc_predictors()` and `classify_landsat(force = TRUE)`.
+* Outside RStudio, parallel downloads could hang for ever: the forked workers shared the connection of the main process. Downloads now always
+  use separate R processes, as many as `workers` says, whatever the number of cores.
+* After a run that was killed, the next one completes images that cover only a part of the area, and fills the catalogue data
+  (sun elevation, cloud cover, processing baseline) of the images that were already there. Missing values in the tables of existing sites are
+  filled in the same way.
+* An image that was deleted because it could not be read is downloaded again at the next run, as announced.
+* `extract_sentinel2()` reads every new image when it checks them; before, only the file headers.
+* `repair_landsat_qa()` repaired only one image at a site that `locate_landsat()` had not checked yet; the others failed with "missing
+  value where TRUE/FALSE needed".
+* New dependencies: curl, httr and jsonlite, which rstac needs too.
+
 # snowman 0.3.2 (2026-12-29)
 
 * `extract_landsat()` stopped after the downloads with "a character vector argument expected", before the scene table was

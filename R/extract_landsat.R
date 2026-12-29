@@ -4,12 +4,22 @@
 #' It processes the area of interest (AOI), transforms coordinates, and downloads
 #' the relevant Landsat scenes.
 #'
-#' Downloads are robust to temporary throttling by the Planetary Computer: GDAL
-#' retries failed HTTP requests (`http_retries`), each scene is attempted up to
-#' `max_retries` times with growing waits, and scenes that still fail are retried
-#' in up to `retry_rounds` further rounds. Every scene's outcome is appended to
-#' `imagery/download_log.csv`; scenes that could not be downloaded are reported
-#' in a warning and attempted again when the function is run again.
+#' When a scene cannot be downloaded, the archive (Microsoft Planetary Computer) is asked for the reason, and
+#' only a busy archive or a lost connection is waited for:
+#' \itemize{
+#'   \item A file that is missing or damaged on the server is given up at once (`BROKEN`). It is called damaged only
+#'     after the whole file has been downloaded and cannot be read from the disk either.
+#'   \item A few scenes that fail because the archive is busy (`NETWORK`) hold up nothing. They are tried again at the
+#'     end, in up to `retry_rounds` further rounds.
+#'   \item When many scenes in a row fail like that, the run waits until the archive answers again, at most
+#'     `max_wait` minutes in all, and goes on with fewer workers if the archive refuses so many requests at once.
+#'   \item When images cannot be written (full disk or quota), or nothing works although the archive answers, the function
+#'     stops at once and says why.
+#'   \item When more than `max_failed` of the site's scenes are missing at the end, the function stops after it has saved what
+#'     came, so that no analysis goes on with an incomplete series unnoticed.
+#' }
+#' Every scene's outcome is appended to `imagery/download_log.csv`. Missing scenes are tried again when the
+#' function is run again.
 #'
 #' The function can be re-run to update a site (e.g. with a later `end_date`): it
 #' downloads only scenes that are not yet known. Known scenes are images on disk,
@@ -66,14 +76,22 @@
 #' for these short-lived files.
 #' @param data_source A character string representing the data source (currently only option is "rstac").
 #' @param force Logical, if TRUE deletes all previously downloaded imagery and the scene tables.
-#' @param max_retries Attempts per scene within one round (default 5), with waits of about 5, 10, 20, 40 s.
-#' @param retry_rounds Further rounds for scenes that failed in all their attempts (default 2).
-#' @param retry_wait Pause in seconds before retry round k is `k * retry_wait` (default 60).
-#' @param http_retries,http_retry_delay GDAL's own retries of failed HTTP requests and the initial
-#' delay in seconds (GDAL_HTTP_MAX_RETRY, GDAL_HTTP_RETRY_DELAY).
+#' @param max_retries Attempts per scene within one round when the archive is busy (default 3, with waits of about 5
+#' and 10 s).
+#' @param retry_rounds Further rounds for scenes that failed because of the archive or for an unknown reason (default
+#' 2). While many scenes are missing and every round brings some of them, there are up to 10.
+#' @param retry_wait First pause in seconds when the run waits for the archive (default 60). Each further pause is twice
+#' as long, up to 5 minutes.
+#' @param max_wait Longest time in minutes that the run waits for the archive in all (default 60, or
+#' `getOption("snowman.max_wait")`).
+#' @param max_failed Share of the site's scenes that may be missing at the end (default 0.05; up to 5 scenes are always
+#' accepted). With more, the function stops after the scene table has been written; the next call goes on with the
+#' missing scenes. 1: never stop because of missing scenes.
+#' @param http_retries,http_retry_delay GDAL's own repetitions of a refused request (default 3) and the first
+#' delay in seconds (default 2; GDAL_HTTP_MAX_RETRY, GDAL_HTTP_RETRY_DELAY).
 #' @return A tibble containing the metadata of all usable Landsat scenes of the site (the content
 #' of `lss_final.csv`), or NULL if there are none. Scenes that could not be downloaded in this run
-#' are in `attr(result, "failed")`.
+#' are in `attr(result, "failed")`, with the reason (`status`, `message`).
 #' @export
 #' @import rstac dplyr sf terra lubridate stringr parallel tibble readr future future.apply
 extract_landsat <- function(aoi,
@@ -89,43 +107,23 @@ extract_landsat <- function(aoi,
                             workers = 1,
                             data_source = "rstac",
                             force = FALSE,
-                            max_retries = 5,
+                            max_retries = 3,
                             retry_rounds = 2,
                             retry_wait = 60,
-                            http_retries = 10,
-                            http_retry_delay = 5,
+                            max_wait = getOption("snowman.max_wait", 60),
+                            max_failed = 0.05,
+                            http_retries = 3,
+                            http_retry_delay = 2,
                             process_workers = NULL,
                             screen_res = 120,
                             screen_workers = NULL,
                             temp_dir = NULL) {
 
-  # --- 1. PORTABLE PARALLEL SETUP (Final, Stable Version) ---
-  # Check if running inside RStudio/RStudio Server (where multicore is unstable)
-  # We use parallelly::supportsMulticore() == FALSE on Linux/Darwin to detect RStudio Server.
-  is_rstudio_env <- parallelly::supportsMulticore() == FALSE && Sys.info()['sysname'] %in% c("Linux", "Darwin")
-
-  # Determine how many workers are currently running in the active plan.
-  current_plan_workers <- future::nbrOfWorkers()
-
-  if (workers > 1 && current_plan_workers <= 1) {
-    oplan <- future::plan()
-    os_type <- Sys.info()['sysname']
-    if (os_type == "Windows" || is_rstudio_env) {
-      future::plan(future::multisession, workers = workers)
-      message(paste("Setting parallel plan to 'multisession' (Sockets) with", workers, "workers for cross-platform stability."))
-    } else if (os_type %in% c("Linux", "Darwin")) {
-      future::plan(future::multicore, workers = workers)
-      message(paste("Setting parallel plan to 'multicore' (Forking) with", workers, "workers."))
-    }
-    # the workers started here are stopped when the function exits (idle workers left running
-    # could be reused later for CPU-heavy steps, with more workers than cores)
-    on.exit(future::plan(oplan), add = TRUE)
-  } else if (workers > 1 && current_plan_workers > 1) {
-    message(paste("Reusing existing parallel plan with", current_plan_workers, "workers."))
-  } else {
-    future::plan(future::sequential)
-  }
-  # --- END OF SETUP ---
+  # --- 1. WORKERS FOR THE DOWNLOADS ---
+  # A plan with workers that the user has set is used as it is; workers started here are stopped when the function exits
+  # (idle workers left running could be reused later for CPU-heavy steps, with more workers than cores)
+  oplan <- set_download_workers(workers)
+  if (!is.null(oplan)) on.exit(future::plan(oplan), add = TRUE)
 
   # Restore the user's global sf and terra settings when the function exits
   old_s2 <- sf::sf_use_s2()
@@ -203,7 +201,8 @@ extract_landsat <- function(aoi,
   # Acquisitions (satellite, WRS path, date) that need no further rows: all known ones except partial
   # images still on disk, whose missing WRS rows are downloaded and mosaicked with them
   closed_acq <- closed_acquisitions(area_landsat_dir, "lss_final.csv", "lss_rejected.csv",
-                                    acq_of = function(f) group_from_file(f, "landsat"))
+                                    acq_of = function(f) group_from_file(f, "landsat"),
+                                    coverages = function(f) fill_of_images(f, area_landsat_dir, calc_coverages))
   disk_files <- list.files(area_landsat_dir, pattern = "GMT.tif$")
   open_files <- disk_files[!group_from_file(disk_files, "landsat") %in% closed_acq]
   open_scenes <- landsat_scene_of_file(open_files)   # their own rows are not downloaded again
@@ -211,7 +210,7 @@ extract_landsat <- function(aoi,
   # first row's name) and rows the screening found not needed: not tried again. Without this, every
   # re-run downloaded the other rows of acquisitions whose image leaves part of the AOI empty (Landsat 7
   # SLC-off stripes, AOI beyond the footprints) and mosaicked them again (dropping their classification)
-  done_scenes <- done_landsat_scenes(area_landsat_dir)
+  done_scenes <- done_landsat_scenes(area_landsat_dir, known)
   final_file <- file.path(area_landsat_dir, "lss_final.csv")
   prev_final <- if (file.exists(final_file)) {
     readr::read_csv(final_file, show_col_types = FALSE, col_types = readr::cols(.default = "c"))
@@ -223,9 +222,10 @@ extract_landsat <- function(aoi,
                                aoi = aoi, site_name = site_name, epsg = epsg, excl_groups = closed_acq,
                                excl_scenes = open_scenes, done_scenes = done_scenes,
                                sats = sats, area_landsat_dir = area_landsat_dir, minclouds = minclouds,
-                               min_clear = min_clear, max_retries = max_retries, retry_rounds = retry_rounds, retry_wait = retry_wait,
-                               http_retries = http_retries, http_retry_delay = http_retry_delay,
-                               screen_res = screen_res, screen_workers = screen_workers)
+                               min_clear = min_clear, max_retries = max_retries, http_retries = http_retries,
+                               http_retry_delay = http_retry_delay, screen_res = screen_res, screen_workers = screen_workers,
+                               rounds = list(watch = new_watch(retry_wait, max_wait), retry_rounds = retry_rounds,
+                                             max_failed = max_failed, n_known = length(known)))
   }
   gc()
   # acquisitions skipped by the clear-sky screen: recorded as rejected, so they are not checked again
@@ -238,7 +238,7 @@ extract_landsat <- function(aoi,
     write_download_log(data.frame(file = dl$not_needed, status = "NOT_NEEDED", attempts = 0L, round = NA_integer_,
                                   message = "adds < 0.1 % of the AOI (QA screening)"), area_landsat_dir)
   report_downloads(dl$log, length(known), area_landsat_dir)
-  failed <- if (is.null(dl$log)) NULL else dl$log %>% filter(status %in% c("ERROR", "BROKEN"))
+  failed <- if (is.null(dl$log)) NULL else dl$log %>% filter(status %in% failed_status)
 
   # lss.csv: catalogue metadata of every downloaded scene (also of those later
   # rejected), accumulated over runs
@@ -249,10 +249,13 @@ extract_landsat <- function(aoi,
                                 col_types = readr::cols(.default = "c"))
     meta <- bind_rows(old_meta[, intersect(meta_cols, names(old_meta))], meta)
   }
-  if (!is.null(meta) && nrow(meta) > 0) {
+  meta <- bind_rows(meta, dl$known)
+  if (nrow(meta) > 0) {
     meta <- meta %>% distinct(file, .keep_all = TRUE)
     write_csv(meta, file.path(area_landsat_dir, "lss.csv"))
   }
+  before <- prev_final
+  prev_final <- fill_from_meta(prev_final, meta, c("DATE_ACQUIRED", "CLOUD_COVER", "SUN_ELEVATION"))
 
   # --- 5. NEW IMAGES: on disk but not yet in the final scene table ---
   tifs <- list.files(area_landsat_dir, pattern = "GMT.tif$")
@@ -270,16 +273,19 @@ extract_landsat <- function(aoi,
   }
   if (length(new_files) == 0) {
     if (is.null(prev_final)) {
+      stop_if_many_failed(dl$log, length(known), max_failed, area_landsat_dir)
       print("Zero Landsat scenes found or downloaded!")
       return(NULL)
     }
     out <- readr::type_convert(prev_final, col_types = readr::cols())
+    if (!identical(before, prev_final)) write_csv(out, final_file)
+    stop_if_many_failed(dl$log, length(known), max_failed, area_landsat_dir)
     attr(out, "failed") <- failed
     return(out)
   }
 
   lss <- tibble(file = new_files)
-  if (!is.null(meta)) lss <- left_join(lss, meta[, intersect(meta_cols, names(meta))], by = "file")
+  if (nrow(meta)) lss <- left_join(lss, meta[, intersect(meta_cols, names(meta))], by = "file")
   lss <- left_join(lss, parse_landsat_files(new_files, site_name), by = "file") %>% arrange(date)
 
   # Checking and coverages are CPU- and memory-bound: at most as many workers as cores
@@ -359,19 +365,9 @@ extract_landsat <- function(aoi,
   write_csv(final, final_file)
   message(nrow(lss), " new scene(s) added; ", nrow(final), " scenes in ", final_file)
 
+  stop_if_many_failed(dl$log, length(known), max_failed, area_landsat_dir)
   attr(final, "failed") <- failed
   return(final)
-}
-
-# Internal Function to Create a Base URL
-make_vsicurl_url <- function(base_url) {
-  paste0(
-    "/vsicurl",
-    "?pc_url_signing=yes",
-    "&pc_collection=landsat-c2-l2",
-    "&url=",
-    base_url
-  )
 }
 
 # Internal Function to Extract Landsat Imagery from STAC.
@@ -381,9 +377,8 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
                                  sats = c("LT04", "LT05", "LE07", "LC08", "LC09"),
                                  start_date, end_date, months = 1:12,
                                  minclouds = NULL, min_clear = 0.05, area_landsat_dir, workers,
-                                 max_retries = 5, retry_rounds = 2, retry_wait = 60,
-                                 http_retries = 10, http_retry_delay = 5, screen_res = 120,
-                                 screen_workers = NULL) {
+                                 max_retries = 3, http_retries = 3, http_retry_delay = 2, rounds = list(),
+                                 screen_res = 120, screen_workers = NULL) {
 
   # Mapping satellites
   sat_map <- c("LT04"="landsat-4", "LT05"="landsat-5", "LE07"="landsat-7", "LC08"="landsat-8", "LC09"="landsat-9")
@@ -392,9 +387,15 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
 
   # Search (all pages, retried if the API is busy)
   t_search <- Sys.time()
-  it_obj <- stac_search_all("landsat-c2-l2", aoi, start_date, end_date)
+  if (is.null(rounds$watch)) rounds$watch <- new_watch()
+  it_obj <- stac_search_all("landsat-c2-l2", aoi, start_date, end_date, rounds$watch)
   message(sprintf("Catalogue search: %d item(s) in %.1f min", length(it_obj$features),
                   as.numeric(difftime(Sys.time(), t_search, units = "mins"))))
+
+  # catalogue data of images that the site has already (a run that was killed leaves them without)
+  known_items <- item_meta(it_obj$features, landsat_item_file, list.files(area_landsat_dir, pattern = "GMT.tif$"))
+  known_items$item <- NULL
+  give <- function(...) c(list(...), list(known = known_items))
 
   # scene group of a catalogue item, in the same form as group_from_file()
   feat_group <- function(x) {
@@ -431,7 +432,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
 
   if (length(it_obj$features) == 0) {
     print("No new Landsat scenes to download!")
-    return(list(meta = NULL, log = NULL))
+    return(give(meta = NULL, log = NULL))
   }
 
   # --- CLEAR-SKY SCREEN OF THE AOI FROM THE QA BAND ONLY ---
@@ -444,7 +445,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
   if (!is.null(min_clear)) {
     grid <- landsat_grid(it_obj, aoi, epsg)
     acq_items <- vapply(it_obj$features, feat_group, character(1))
-    qa_url <- function(x) make_vsicurl_url(x$assets$qa_pixel$href)
+    qa_url <- function(x) signed_vsicurl(x$assets$qa_pixel$href, "landsat-c2-l2")
     # the order in which the rows of an acquisition are read (reading stops when the AOI is covered): Tier 1
     # rows that cover at least 30 % of the AOI first, because their geolocation is reliable, then by the
     # catalogue overlap with the AOI
@@ -461,16 +462,18 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     screen <- screen_acquisitions(it_obj$features, acq_items, qa_url, qa_class_landsat, grid$exte, grid$reso,
                                   sf::st_crs(aoi)$wkt, label = "WRS row", prio = prio, coarse = screen_res,
                                   fill_value = 1, check_bits = TRUE,
-                                  workers = screen_pool_size(screen_workers, workers),
+                                  workers = screen_pool_size(screen_workers, workers), rounds = rounds,
                                   log_file = file.path(area_landsat_dir, "lss_screen_log.csv"))
     open_acq <- unique(vapply(strsplit(excl_scenes, "_"), function(z) paste(z[1], substr(z[2], 1, 3), z[3], sep = "_"),
                               character(1)))
+    gave_up <- isTRUE(attr(screen, "gave_up"))
     screen$keep <- !screen$ok | screen$acq %in% open_acq | screen$clear >= min_clear
     screened_acq <- screen$acq[screen$ok]
     screened_need <- attr(screen, "need")
     rej <- screen[!screen$keep, ]
-    message(sum(!screen$ok), " acquisition(s) could not be checked (downloaded as before); ", nrow(rej),
-            " of ", sum(screen$ok), " checked have less than ", 100 * min_clear, " % of the AOI clear and are skipped")
+    message("  ", if (any(!screen$ok)) paste0(sum(!screen$ok), " acquisition(s) could not be checked",
+                                              if (!gave_up) " (they are downloaded and checked then)", "; "),
+            nrow(rej), " of ", sum(screen$ok), " checked have less than ", 100 * min_clear, " % of the AOI clear and are skipped")
     if (nrow(rej)) {
       rf <- it_obj$features[acq_items %in% rej$acq]
       ra <- acq_items[acq_items %in% rej$acq]
@@ -489,8 +492,10 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     it_obj <- it_obj %>% items_filter(filter_fn = function(x) as.character(x$id) %in% keep_ids)
     if (length(it_obj$features) == 0) {
       print("No new Landsat scenes with clear sky over the AOI to download!")
-      return(list(meta = NULL, log = NULL, rejected = rejected_screen, not_needed = not_needed))
+      return(give(meta = NULL, log = NULL, rejected = rejected_screen, not_needed = not_needed))
     }
+    if (gave_up) return(give(meta = NULL, log = not_tried(it_obj$features, landsat_item_file, rounds$watch), rejected = rejected_screen,
+                             not_needed = not_needed))
   }
 
   suppressMessages({
@@ -502,7 +507,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
 
   if (nrow(itst) == 0) {
     print("No new Landsat scenes to download!")
-    return(list(meta = NULL, log = NULL, rejected = rejected_screen, not_needed = not_needed))
+    return(give(meta = NULL, log = NULL, rejected = rejected_screen, not_needed = not_needed))
   }
 
   itst$area <- area_m2(itst, epsg) / (1000 * 1000)
@@ -562,15 +567,12 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
   # unknown items are partial duplicates of downloaded scenes)
   if (length(it_obj$features) == 0) {
     print("No new Landsat scenes to download!")
-    return(list(meta = NULL, log = NULL, rejected = rejected_screen, not_needed = not_needed))
+    return(give(meta = NULL, log = NULL, rejected = rejected_screen, not_needed = not_needed))
   }
   message(length(it_obj$features), " Landsat scene(s) to download")
 
   # --- DOWNLOAD IN PARALLEL (FUTURE), WITH RETRIES ---
-  res <- process_features_in_parallel(it_obj, area_landsat_dir, aoi, workers, epsg = epsg,
-                                      max_retries = max_retries, retry_rounds = retry_rounds,
-                                      retry_wait = retry_wait, http_retries = http_retries,
-                                      http_retry_delay = http_retry_delay)
+  res <- process_features_in_parallel(it_obj, area_landsat_dir, aoi, epsg, max_retries, http_retries, http_retry_delay, rounds)
 
   # Second pass: the rows dropped above, for acquisitions whose downloaded images leave part of the AOI
   # empty (fill proportion >= 0.005, as in closed_acquisitions())
@@ -589,10 +591,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     if (length(it2$features)) {
       message(length(it2$features), " more WRS row(s) for ", length(part_acq),
               " acquisition(s) whose images leave part of the area empty")
-      res2 <- process_features_in_parallel(it2, area_landsat_dir, aoi, workers, epsg = epsg,
-                                           max_retries = max_retries, retry_rounds = retry_rounds,
-                                           retry_wait = retry_wait, http_retries = http_retries,
-                                           http_retry_delay = http_retry_delay)
+      res2 <- process_features_in_parallel(it2, area_landsat_dir, aoi, epsg, max_retries, http_retries, http_retry_delay, rounds)
       res <- dplyr::bind_rows(res, res2)
     }
   }
@@ -620,25 +619,21 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     mutate(DATE_ACQUIRED = ymd(DATE_ACQUIRED)) %>%
     rownames_to_column("id")
 
-  return(list(meta = idsALL, log = res, rejected = rejected_screen, not_needed = not_needed))
+  return(give(meta = idsALL, log = res, rejected = rejected_screen, not_needed = not_needed))
 }
 
-#' Internal Function: Parallel Feature Processing with Grid Alignment
-process_features_in_parallel <- function(it_obj, area_landsat_dir, aoi, workers, epsg,
-                                         max_retries = 5, retry_rounds = 2, retry_wait = 60,
-                                         http_retries = 10, http_retry_delay = 5) {
-
-  # 1. Grid template (see landsat_grid())
+# Internal: downloads the catalogue items on the grid of the area (see landsat_grid()), in parallel and with retries.
+# `rounds`: the arguments of download_rounds() for them
+process_features_in_parallel <- function(it_obj, area_landsat_dir, aoi, epsg, max_retries = 3, http_retries = 3,
+                                         http_retry_delay = 2, rounds = list()) {
   Sys.setenv(GDAL_HTTP_MAX_RETRY = http_retries, GDAL_HTTP_RETRY_DELAY = http_retry_delay)
   cloud_gdal_env()
   grid <- landsat_grid(it_obj, aoi, epsg)
-
-  # 2. Parallel downloads with retry rounds (workers: the plan set in extract_landsat)
-  download_rounds(it_obj$features, process_feature,
-                  list(area_landsat_dir = area_landsat_dir, aoi = aoi, exte = grid$exte, reso = grid$reso,
-                       max_retries = max_retries, http_retries = http_retries,
-                       http_retry_delay = http_retry_delay),
-                  retry_rounds = retry_rounds, retry_wait = retry_wait)
+  do.call(download_rounds, c(list(
+    it_obj$features, process_feature,
+    list(area_landsat_dir = area_landsat_dir, aoi = aoi, exte = grid$exte, reso = grid$reso, max_retries = max_retries,
+         http_retries = http_retries, http_retry_delay = http_retry_delay),
+    image_dir = area_landsat_dir, file_fun = landsat_item_file, href_fun = function(ft) rstac::assets_url(ft)[[1]]), rounds))
 }
 
 # Internal: the AOI's grid. The extent comes from the AOI itself, and only the pixel alignment (origin)
@@ -650,7 +645,8 @@ landsat_grid <- function(it_obj, aoi, epsg) {
   grid_origin <- c(15, 15) # Landsat C2 UTM grid: pixel corners at 15 m offsets
   idx <- which(vapply(it_obj$features, item_epsg, numeric(1)) == epsg)
   if (length(idx) > 0) {
-    tmp_url <- make_vsicurl_url(rstac::assets_url(it_obj$features[[idx[1]]])[[1]])
+    cloud_gdal_env()
+    tmp_url <- signed_vsicurl(rstac::assets_url(it_obj$features[[idx[1]]])[[1]], "landsat-c2-l2")
     r_scene <- try(terra::rast(tmp_url), silent = TRUE)
     if (!inherits(r_scene, "try-error")) {
       grid_origin <- terra::origin(r_scene)
@@ -686,97 +682,56 @@ aoi_grid_extent <- function(aoi, epsg, reso, origin) {
 }
 
 
-#' Internal Function: Single Feature Extraction with Retry Logic
-#'
-#' All bands must be read: a band that cannot be opened fails the attempt (earlier
-#' versions replaced it with an empty band, which made the image unusable for
-#' classification). The image is written under a temporary name and renamed only
-#' after it has been read back, so an interrupted run never leaves a partial image
-#' that would count as downloaded. Returns a one-row tibble
-#' (file, status = SUCCESS / EXISTS / ERROR / BROKEN, attempts, message). `offset`: see locate_landsat().
-#' @noRd
-process_feature <- function(ft, area_landsat_dir, aoi, exte, reso,
-                            max_retries = 5, http_retries = 10, http_retry_delay = 5, offset = c(0, 0)) {
-
-  # self-contained for parallel workers
-  make_vsicurl_url <- function(base_url) {
-    paste0("/vsicurl", "?pc_url_signing=yes", "&pc_collection=landsat-c2-l2", "&url=", base_url)
-  }
-  # GDAL retries throttled / failed HTTP requests itself before an attempt fails
+# Internal: downloads one scene (one WRS row of a pass) for the area. All bands must be read (read_bands() tells why one
+# cannot be). The image is written under a temporary name and renamed only after it has been read back, so an interrupted
+# run never leaves a partial image that would count as downloaded. Returns a one-row tibble (file, status, attempts,
+# message); the statuses are explained at download_rounds(). `offset` (map units, x east, y north): a scene whose content is
+# displaced is read where the content of the area lies, and then given the area's own grid (see locate_landsat()).
+process_feature <- function(ft, area_landsat_dir, aoi, exte, reso, max_retries = 3, http_retries = 3, http_retry_delay = 2,
+                            offset = c(0, 0)) {
+  # GDAL repeats a refused request itself a few times, within seconds
   Sys.setenv(GDAL_HTTP_MAX_RETRY = http_retries, GDAL_HTTP_RETRY_DELAY = http_retry_delay)
   cloud_gdal_env()
-
-  nm <- paste0(paste(str_split(ft$id, "_")[[1]][1:4], collapse = "_"), "_",
-               gsub("-", "", substr(ft$properties$created, 1, 10)), "_",
-               paste(str_split(ft$id, "_")[[1]][5:6], collapse = "_"), "_",
-               gsub(":", "", substr(ft$properties$datetime, 12, 19)), "GMT.tif")
+  nm <- landsat_item_file(ft)
   out <- function(status, attempts, msg = "") {
     dplyr::tibble(file = nm, status = status, attempts = as.integer(attempts), message = substr(msg, 1, 500))
   }
-
   output_file <- file.path(area_landsat_dir, nm)
   if (file.exists(output_file)) return(out("EXISTS", 0))
   tmp_file <- paste0(output_file, ".part")
+  template <- terra::rast(extent = terra::ext(exte + rep(offset, each = 2)), resolution = reso, crs = sf::st_crs(aoi)$wkt)
 
-  full_url <- make_vsicurl_url(rstac::assets_url(ft))
-  err <- ""
-  prev_bad <- NULL; same_bad <- 0
-
-  for (iii in seq_len(max_retries)) {
-    # Open every band separately. A band that fails to open while all the others open is
-    # probably a damaged file on the server (rare on the Planetary Computer); when the same
-    # band(s) fail in 3 attempts in a row, the scene is given up as BROKEN instead of being
-    # retried for minutes. Throttling makes all or varying bands fail, which is retried.
-    r_list <- lapply(full_url, function(u) try(terra::rast(u), silent = TRUE))
-    bad <- which(vapply(r_list, inherits, logical(1), "try-error"))
-    if (length(bad)) {
-      err <- paste0("cannot open ", paste(sub(".*/", "", full_url[bad]), collapse = ", "), ": ",
-                    trimws(as.character(r_list[[bad[1]]])))
-      same_bad <- if (identical(bad, prev_bad)) same_bad + 1 else 1
-      prev_bad <- bad
-      if (length(bad) < length(full_url) && same_bad >= 3) return(out("BROKEN", iii, err))
-      if (iii < max_retries) Sys.sleep(min(300, 5 * 2^(iii - 1)) * stats::runif(1, 0.75, 1.25))
-      next
-    }
-    prev_bad <- NULL; same_bad <- 0
-    e <- try({
-      r_remote <- terra::rast(r_list)       # all Landsat bands share the 30 m grid
-
-      # Alignment Step: Use Numeric Template to force exact Grid
-      # `offset` (map units, x east, y north): a scene whose content is displaced is read where the content
-      # of the area lies, and then given the area's own grid (see locate_landsat())
-      template <- terra::rast(extent = terra::ext(exte + rep(offset, each = 2)), resolution = reso, crs = sf::st_crs(aoi)$wkt)
-
-      # Cut the scene with the template's extent plus 2 pixels, snapped outward. (Cutting with the
-      # AOI let crop() snap to the nearest pixel edge, which dropped the template's outermost row or
-      # column wherever the AOI edge lay more than half a pixel inside it; those pixels stayed empty.)
-      cut_ext <- terra::ext(terra::project(terra::as.polygons(terra::ext(template), crs = terra::crs(template)),
-                                       terra::crs(r_remote))) + 2 * reso
-      r_cropped <- terra::crop(r_remote, cut_ext, snap = "out")
-      r_final <- terra::project(r_cropped, template, method = "near")
-      if (any(offset != 0)) terra::ext(r_final) <- terra::ext(exte)
-
-      # Metadata formatting
-      names(r_final) <- sapply(str_split(names(r_final), "_"), function(x) paste(x[8:9], collapse = "_"))
-      r_final <- r_final[[c(names(r_final)[grepl("SR_", names(r_final))] %>% sort,
-                            names(r_final)[grepl("ST_", names(r_final))] %>% sort,
-                            names(r_final)[grepl("QA_", names(r_final))] %>% sort)]]
-      write_landsat_image(r_final, tmp_file)
-
-      # read the written image back before it counts as downloaded
-      chk <- terra::rast(tmp_file)
-      if (terra::nlyr(chk) != terra::nlyr(r_final)) stop("written image has missing bands")
-      invisible(terra::global(chk[[1]], "notNA"))
-      if (!file.rename(tmp_file, output_file)) stop("could not rename ", tmp_file)
-    }, silent = TRUE)
-
-    if (!inherits(e, "try-error")) return(out("SUCCESS", iii))
-    err <- trimws(as.character(e))
-    unlink(tmp_file)
-    if (grepl("extents do not overlap", err)) return(out("ERROR", iii, err))    # trying again does not help
-    if (iii < max_retries) Sys.sleep(min(300, 5 * 2^(iii - 1)) * stats::runif(1, 0.75, 1.25))
+  hrefs <- rstac::assets_url(ft)
+  # Cut the scene with the template's extent plus 2 pixels, snapped outward. (Cutting with the AOI let crop() snap to the
+  # nearest pixel edge, which dropped the template's outermost row or column wherever the AOI edge lay more than half a
+  # pixel inside it; those pixels stayed empty.)
+  window <- function(address, k) {
+    r <- terra::rast(address)
+    cut_ext <- terra::ext(terra::project(terra::as.polygons(terra::ext(template), crs = terra::crs(template)), terra::crs(r))) + 2 * reso
+    x <- terra::crop(r, cut_ext, snap = "out")
+    if (!terra::hasValues(x)) stop("no values could be read")
+    # USGS file names: <sat>_<level>_<path/row>_<date>_<processing date>_<collection>_<tier>_<band>
+    names(x) <- paste(strsplit(sub("\\.tiff?$", "", basename(hrefs[k]), ignore.case = TRUE), "_")[[1]][8:9], collapse = "_")
+    x
   }
-  out("ERROR", max_retries, err)
+  got <- read_bands(hrefs, "landsat-c2-l2", window, max_tries = max_retries, tmp = paste0(output_file, ".whole.part"))
+  if (got$status != "OK") return(out(got$status, got$attempts, got$message))
+
+  e <- gdal_try({
+    r_final <- terra::project(terra::rast(got$bands), template, method = "near")
+    if (any(offset != 0)) terra::ext(r_final) <- terra::ext(exte)
+    b <- names(r_final)
+    r_final <- r_final[[c(sort(b[grepl("SR_", b)]), sort(b[grepl("ST_", b)]), sort(b[grepl("QA_", b)]))]]
+    write_landsat_image(r_final, tmp_file)
+    chk <- terra::rast(tmp_file)                                       # read back before it counts as downloaded
+    if (terra::nlyr(chk) != length(hrefs)) stop("written image has missing bands")
+    invisible(terra::global(chk[[1]], "notNA"))
+    if (!file.rename(tmp_file, output_file)) stop("could not rename ", tmp_file)
+    TRUE
+  })
+  if (!is_failure(e)) return(out("SUCCESS", got$attempts, got$message))
+  unlink(tmp_file)
+  out(if (can_write(area_landsat_dir)) "ERROR" else "DISK", got$attempts, short_message(e, 500))
 }
 
 #' Quality Control: Reset Workers
@@ -799,7 +754,7 @@ check_raster <- function(image, image_dir){
   
   # 2. Force a read of the min/max values 
   # This verifies that the actual data blocks/tiles are readable
-  chk <- try(terra::minmax(r), silent = TRUE)
+  chk <- try(terra::minmax(r, compute = TRUE), silent = TRUE)
   
   if(inherits(chk, "try-error")) {
     return(image)
@@ -851,13 +806,16 @@ landsat_scene_of_file <- function(files) {
   }, character(1))
 }
 
-# Internal: scenes (sat_pathrow_date) downloaded in earlier runs or found not needed by the screening,
-# from imagery/download_log.csv
-done_landsat_scenes <- function(image_dir) {
+# Internal: scenes (sat_pathrow_date) that need no download, from imagery/download_log.csv: rows of passes that the site
+# has (`known`: their groups), downloaded in earlier runs or found not needed by the screening, and scenes that do not reach the
+# area. (A pass without an image, e.g. one that was deleted because it could not be read, is downloaded again.)
+done_landsat_scenes <- function(image_dir, known) {
   f <- file.path(image_dir, "download_log.csv")
   if (!file.exists(f)) return(character(0))
   lg <- tryCatch(readr::read_csv(f, show_col_types = FALSE, col_types = readr::cols(.default = "c")),
                  error = function(e) NULL)
   if (is.null(lg) || !all(c("file", "status") %in% names(lg))) return(character(0))
-  unique(stats::na.omit(landsat_scene_of_file(lg$file[lg$status %in% c("SUCCESS", "EXISTS", "NOT_NEEDED")])))
+  lg <- lg[!duplicated(lg$file, fromLast = TRUE), ]                    # the last outcome counts
+  ok <- lg$status %in% c("SUCCESS", "EXISTS", "NOT_NEEDED") & group_from_file(lg$file, "landsat") %in% known
+  unique(stats::na.omit(landsat_scene_of_file(lg$file[ok | lg$status %in% "NO_OVERLAP"])))
 }

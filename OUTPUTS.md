@@ -123,7 +123,7 @@ Scenes with less than `min_clear` (default 0.1) of the site clear are not kept.
 |---|---|
 | `lss_rejected.csv`, `s2s_rejected.csv` | scenes not used, with their fill, cloud and clear shares: too cloudy at the QA screening or after download, or (Landsat, `reason` = `geolocation`) without a place that can be found. They are not downloaded again on a re-run; delete the file (or use `force`) to check them again |
 | `lss.csv`, `s2s.csv` | catalogue metadata of every downloaded scene, also of those later rejected |
-| `download_log.csv` | every download attempt: `time`, `file`, `status` (`SUCCESS`, `EXISTS`, `NOT_NEEDED`, `ERROR`, `BROKEN`), `attempts`, `round`, `message`. Scenes with `ERROR` or `BROKEN` are tried again on a re-run |
+| `download_log.csv` | how every scene ended, run by run: `time`, `file`, `status`, `attempts`, `round`, `message` (the reason). `SUCCESS`, `EXISTS`: the image is there. `NOT_NEEDED`: the row adds nothing to the area. `NO_OVERLAP`: the scene does not reach the area. `BROKEN`: a file is missing on the server or damaged there (`message` names the band). `NETWORK`: the archive was busy or could not be reached. `ERROR`: another reason. Scenes with one of the last three are tried again on a re-run |
 | `lss_screen_log.csv`, `s2s_screen_log.csv` | the clear-sky screening of the last run: per acquisition (`acq`) whether it passed (`ok`), its clear share (`clear`), time (`secs`), file reads (`reads`, `failed_reads`), whether it was read from overviews (`coarse`) and the `error` if any |
 | `s2s_merged.csv` | (Sentinel-2) acquisitions mosaicked from several tiles |
 

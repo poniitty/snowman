@@ -17,11 +17,13 @@ extract_sentinel2(
   workers = 1,
   data_source = "rstac",
   force = FALSE,
-  max_retries = 5,
+  max_retries = 3,
   retry_rounds = 2,
   retry_wait = 60,
-  http_retries = 10,
-  http_retry_delay = 5,
+  max_wait = getOption("snowman.max_wait", 60),
+  max_failed = 0.05,
+  http_retries = 3,
+  http_retry_delay = 2,
   groups = NULL,
   max_per_month = NULL,
   min_clear = 0.05,
@@ -62,14 +64,8 @@ workers than cores helps (e.g. twice the cores).}
 
 \item{force}{Logical, if TRUE deletes all previously downloaded imagery and the scene tables.}
 
-\item{max_retries}{Attempts per scene within one round (default 5), with waits of about 5, 10, 20, 40 s.}
-
-\item{retry_rounds}{Further rounds for scenes that failed in all their attempts (default 2).}
-
-\item{retry_wait}{Pause in seconds before retry round k is \code{k * retry_wait} (default 60).}
-
-\item{http_retries, http_retry_delay}{GDAL's own retries of failed HTTP requests and the initial
-delay in seconds (GDAL_HTTP_MAX_RETRY, GDAL_HTTP_RETRY_DELAY).}
+\item{max_retries, retry_rounds, retry_wait, max_wait, max_failed, http_retries, http_retry_delay}{How failed downloads
+are treated, as in \code{\link[=extract_landsat]{extract_landsat()}}.}
 
 \item{groups}{Optional character vector of scene groups \code{"<sat>_<tile>_<yyyymmdd>"} (e.g.
 \code{"S2A_T33WXR_20170903"}): only these scenes are downloaded (not screened for clear sky; subject to
@@ -128,7 +124,7 @@ of \code{s2s_final.csv}, including the processing baseline of each scene in \cod
 to harmonise the reflectance offset of baseline 04.00 and later, and the acquisition geometry in
 \code{SUN_ELEVATION}, \code{SUN_AZIMUTH} and \code{RELATIVE_ORBIT}; scenes of earlier runs that lack the latter two get
 them on a re-run covering their dates), or NULL if there are none. Scenes that could not be downloaded in this run
-are in \code{attr(result, "failed")}.
+are in \code{attr(result, "failed")}, with the reason (\code{status}, \code{message}).
 }
 \description{
 This function extracts Sentinel-2 imagery that fulfills the specified arguments.
@@ -136,12 +132,10 @@ It processes the area of interest (AOI), transforms coordinates, and downloads
 the relevant Sentinel-2 L2A scenes from Microsoft Planetary Computer.
 }
 \details{
-Downloads are robust to temporary throttling by the Planetary Computer: GDAL
-retries failed HTTP requests (\code{http_retries}), each scene is attempted up to
-\code{max_retries} times with growing waits, and scenes that still fail are retried
-in up to \code{retry_rounds} further rounds. Every scene's outcome is appended to
-\code{imagery/download_log.csv}; scenes that could not be downloaded are reported
-in a warning and attempted again when the function is run again.
+When a scene cannot be downloaded, the archive (Microsoft Planetary Computer) is asked for the reason, and
+only a busy archive or a lost connection is waited for; see \code{\link[=extract_landsat]{extract_landsat()}} for what happens in each case. Every
+scene's outcome is appended to \code{imagery/download_log.csv}. Missing scenes are tried again when the function is run
+again.
 
 The function can be re-run to update a site (e.g. with a later \code{end_date}): it
 downloads only scenes that are not yet known. Known scenes are images on disk,
