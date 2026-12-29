@@ -4,12 +4,13 @@
 
 * **`locate_landsat()` is new** and replaces the three separate checks of the packages. It recognises a scene by
   the fine pattern of the near infrared (each pixel minus its 3 x 3 mean, divided by the local spread), compared with
-  the mean pattern of the 10 clearest Tier 1 scenes of the half-month, at every shift up to 70 % of the area's width.
-  Snow, haze and thin cloud do not disturb it, so it places the scenes that kinos needs as well as those for ruska.
-  On the 16 619 scenes of 14 test areas it put 133 more TM scenes at their right place than the old check, 103 of them
-  from 1984-1999, and used none at a wrong place (before: 92). It takes seconds to a few minutes per site.
-  - It checks all TM scenes and all Tier 2 scenes, also of Landsat 7-9, and 40 clear Tier 1 scenes per later sensor,
-    whose offsets of a few metres ruska needs (`geo_x`, `geo_y`; accurate to 0.5 m for shifts made on real images).
+  the mean pattern of the 10 clearest Tier 1 Landsat 8-9 scenes of the half-month, at every shift up to 70 % of the area's
+  width. Snow, haze and thin cloud do not disturb it, so it places the scenes that kinos needs as well as those for ruska.
+  On the 16 619 scenes of 14 test areas it put about 130 more TM scenes at their right place than the old check, 100 of
+  them from 1984-1999, and used none at a wrong place (before: 92). It takes seconds to a few minutes per site.
+  - It checks all TM scenes and all Tier 2 scenes, also of Landsat 7-9, and the 40 clearest Tier 1 scenes of each later
+    sensor in the snow-free season, whose offsets of a few metres ruska needs (`geo_x`, `geo_y`; accurate to 0.5 m for
+    shifts made on real images).
   - Displaced scenes are downloaded again in parallel. Without a connection they are moved in the file, and downloaded
     by the next run.
   - Offsets of 1-3 pixels are moved back in the file (kinos and ruska did this each for itself).

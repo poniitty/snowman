@@ -57,8 +57,8 @@ corrects it. kinos and ruska rely on its result. Run it after \code{\link[=extra
 \details{
 \strong{How a scene is recognised.} By the fine pattern of the near infrared (each pixel minus the mean of its
 3 x 3 neighbourhood, divided by the local spread), which follows ridges, streams and shores. It is compared
-with the mean pattern of the 10 clearest Tier 1 Landsat 7-9 scenes of the season (24 half-months; Tier 1 TM
-scenes stand in where there are fewer than 3 of these), at every shift of up to a third of the area's width.
+with the mean pattern of the 10 clearest Tier 1 Landsat 8-9 scenes of the season (24 half-months; Landsat 7 and then
+Tier 1 TM scenes stand in where these are missing), at every shift of up to a third of the area's width.
 Snow, haze and thin cloud do not matter as long as the ground shows: every scene is compared with and
 without the pixels that the QA band calls cloud. TM and Tier 2 Landsat 7 scenes that are not recognised get a second
 look, with shifts of up to 70 \% of the width and the references of the neighbouring half-months.
@@ -68,9 +68,9 @@ hold at every site: 5 for a match within 3 pixels of the scene's place, 7 for on
 also be 1.3 times as high as any other (mirror images, which should match nowhere, reach 6).
 
 \strong{What is checked.} All TM scenes, all Tier 2 scenes and the scenes that serve as reference. Of the other
-Tier 1 scenes of Landsat 7-9 the 40 clearest of each sensor are measured as well, for the offset of a few metres
-that a sensor can have (\code{geo_x}, \code{geo_y}; ruska uses it in its models). The rest is not checked: none of 10 865
-such scenes in the tests was displaced.
+Tier 1 scenes of Landsat 7-9 the 40 clearest of each sensor in the snow-free season are measured as well, for the
+offset of a few metres that a sensor can have (\code{geo_x}, \code{geo_y}; ruska corrects its models for it). The rest is not
+checked: none of 10 865 such scenes in the tests was displaced.
 
 \strong{What is done.}
 \itemize{

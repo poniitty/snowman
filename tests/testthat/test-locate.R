@@ -252,6 +252,29 @@ test_that("nothing is dropped where the check cannot recognise the landscape", {
   expect_false(dir.exists(s$aside))
 })
 
+test_that("the reference is Landsat 8-9 where there is enough of it, the sensors' sample is snow-free", {
+  days <- function(y, md) sprintf("%d-%s", y, md)
+  f <- c(geo_name("LC08", "T1", days(2013:2024, "07-10")), geo_name("LE07", "T1", days(2000:2024, "07-12")),
+         geo_name("LE07", "T1", days(2000:2024, "04-12")), geo_name("LC08", "T1", days(2013:2015, "04-10")),
+         geo_name("LT05", "T1", days(1984:1999, "10-12")), geo_name("LC08", "T2", "2020-07-01"))
+  oli <- substr(f, 1, 4) == "LC08"; tm <- substr(f, 1, 4) == "LT05"; july <- grepl("_[0-9]{4}07", f)
+  info <- geo_scene_info(f, list(lon = 21))
+  clear <- rep(c(0.9, 0.5), length.out = length(f))
+  ref <- geo_pick_references(info, clear, rep(TRUE, length(f)))
+  bin <- function(md) geo_scene_info(geo_name("LC08", "T1", days(2020, md)), list(lon = 21))$bin
+  expect_length(ref[[bin("07-10")]], 10)
+  expect_true(all(oli[ref[[bin("07-10")]]]))                          # 12 scenes of Landsat 8
+  expect_true(any(!oli[ref[[bin("04-12")]]]) && !any(tm[ref[[bin("04-12")]]]))   # 3 only: Landsat 7 as well
+  expect_true(all(tm[ref[[bin("10-12")]]]))                           # nothing later than TM
+  expect_false(any(grepl("_T2_", f[unlist(ref)])))
+  s <- geo_sample(info, clear, rep(TRUE, length(f)), lat = 69, n = 20)
+  expect_true(all(july[s]) && !any(tm[s]) && !any(grepl("_T2_", f[s])))
+  expect_equal(as.vector(table(info$group[s])[c("OLI", "ETM+", "ETM+ late")]), c(12, 20, 5))
+  expect_false(any(geo_sample(info, clear, rep(TRUE, length(f)), lat = -36)))    # July is winter there
+  expect_true(any(geo_sample(info, clear, rep(TRUE, length(f)), lat = 3)[!july]))    # the tropics: all year
+  expect_false(any(geo_sample(info, clear * 0.1, rep(TRUE, length(f)), lat = 69)))   # overcast scenes show nothing
+})
+
 test_that("Tier 1 TM scenes are the reference where later sensors are missing", {
   w <- geo_world()
   g <- c(t1(sprintf("%d-07-12", 1986:1990)), t2("1991-07-12"))

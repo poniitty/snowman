@@ -10,8 +10,8 @@
 #'
 #' **How a scene is recognised.** By the fine pattern of the near infrared (each pixel minus the mean of its
 #' 3 x 3 neighbourhood, divided by the local spread), which follows ridges, streams and shores. It is compared
-#' with the mean pattern of the 10 clearest Tier 1 Landsat 7-9 scenes of the season (24 half-months; Tier 1 TM
-#' scenes stand in where there are fewer than 3 of these), at every shift of up to a third of the area's width.
+#' with the mean pattern of the 10 clearest Tier 1 Landsat 8-9 scenes of the season (24 half-months; Landsat 7 and then
+#' Tier 1 TM scenes stand in where these are missing), at every shift of up to a third of the area's width.
 #' Snow, haze and thin cloud do not matter as long as the ground shows: every scene is compared with and
 #' without the pixels that the QA band calls cloud. TM and Tier 2 Landsat 7 scenes that are not recognised get a second
 #' look, with shifts of up to 70 % of the width and the references of the neighbouring half-months.
@@ -21,9 +21,9 @@
 #' also be 1.3 times as high as any other (mirror images, which should match nowhere, reach 6).
 #'
 #' **What is checked.** All TM scenes, all Tier 2 scenes and the scenes that serve as reference. Of the other
-#' Tier 1 scenes of Landsat 7-9 the 40 clearest of each sensor are measured as well, for the offset of a few metres
-#' that a sensor can have (`geo_x`, `geo_y`; ruska uses it in its models). The rest is not checked: none of 10 865
-#' such scenes in the tests was displaced.
+#' Tier 1 scenes of Landsat 7-9 the 40 clearest of each sensor in the snow-free season are measured as well, for the
+#' offset of a few metres that a sensor can have (`geo_x`, `geo_y`; ruska corrects its models for it). The rest is not
+#' checked: none of 10 865 such scenes in the tests was displaced.
 #'
 #' **What is done.**
 #' * Displaced scenes are downloaded again so that their content lands on its place and fills the area, and
@@ -113,7 +113,7 @@ locate_landsat <- function(image_df = NULL, site_name, base_landsat_dir, redownl
   info <- geo_scene_info(sc$file, grid)
   ref <- geo_pick_references(info, sc$clear_proportion, sc$on_disk & !sc$aside)
   need <- info$tm | info$tier == "T2" | seq_len(nrow(sc)) %in% unlist(ref) |
-    geo_sample(info, sc$clear_proportion, sc$on_disk & !sc$aside)
+    geo_sample(info, sc$clear_proportion, sc$on_disk & !sc$aside, grid$lat)
   todo <- which(asked & sc$on_disk & need & (!known | (waiting & redownload)))
   skip <- asked & sc$on_disk & !need & !known
   sc$geo_status[skip] <- "not checked"; sc$geo_dx[skip] <- 0L; sc$geo_dy[skip] <- 0L; sc$geo_version[skip] <- 2L
@@ -320,29 +320,35 @@ geo_scene_info <- function(files, grid) {
 }
 geo_bin_distance <- function(a, b) { d <- abs(a - b); pmin(d, 24 - d) }
 
-# Internal: the reference scenes of the 24 half-months: the 10 clearest Tier 1 scenes of Landsat 7-9 of the
-# half-month and its neighbours (up to 4 on each side, until there are 3); Tier 1 TM scenes where these are missing
+# Internal: the reference scenes of the 24 half-months: the 10 clearest Tier 1 scenes of Landsat 8-9 of the half-month
+# and its neighbours (up to 2 on each side, until there are 6), so that all sensors are measured against the same one.
+# Where these are missing, those of Landsat 7-9 (up to 4 half-months away, at least 3), then Tier 1 TM scenes.
 geo_pick_references <- function(info, clear, usable, n = 10L) {
   clear[is.na(clear)] <- 0
   t1 <- usable & info$tier %in% "T1" & clear > 0.05
-  pick <- function(b, ok) {
-    for (h in 1:4) {
+  pick <- function(b, ok, far, least) {
+    for (h in seq_len(far)) {
       j <- which(ok & geo_bin_distance(info$bin, b) <= h)
-      if (length(j) >= 3) return(j[order(-clear[j])][seq_len(min(n, length(j)))])
+      if (length(j) >= least) return(j[order(-clear[j])][seq_len(min(n, length(j)))])
     }
     integer(0)
   }
   lapply(1:24, function(b) {
-    j <- pick(b, t1 & !info$tm)
-    if (length(j)) j else pick(b, t1)
+    j <- pick(b, t1 & info$group == "OLI", 2, 6)
+    if (!length(j)) j <- pick(b, t1 & !info$tm, 4, 3)
+    if (!length(j)) j <- pick(b, t1, 4, 3)
+    j
   })
 }
 
-# Internal: the `n` clearest Tier 1 scenes of each later sensor (TRUE/FALSE per scene)
-geo_sample <- function(info, clear, usable, n = 40L) {
+# Internal: the `n` clearest Tier 1 scenes of each later sensor in the snow-free season (18 June to 17 September; half a
+# year later on the southern hemisphere, all year in the tropics), for the offset of a few metres that a sensor
+# can have (TRUE/FALSE per scene). Under snow the pattern is mostly the shading of the terrain, which moves with the sun.
+geo_sample <- function(info, clear, usable, lat, n = 40L) {
   clear[is.na(clear)] <- 0
+  season <- if (abs(lat) < 23.5) 1:24 else if (lat > 0) 12:17 else c(24, 1:5)
   out <- rep(FALSE, nrow(info))
-  ok <- usable & info$tier %in% "T1" & !info$tm
+  ok <- usable & info$tier %in% "T1" & !info$tm & info$bin %in% season & clear > 0.1
   for (g in unique(info$group[ok])) {
     j <- which(ok & info$group == g)
     out[j[order(-clear[j])][seq_len(min(n, length(j)))]] <- TRUE

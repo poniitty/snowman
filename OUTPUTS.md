@@ -231,8 +231,9 @@ Written by `calc_snow_variables()` into the site folder, in sites made by older 
 
 Landsat scenes, mostly Tier 2 scenes of TM and Landsat 7, can be displaced by up to 8 km. `locate_landsat()` compares the
 fine pattern of the near infrared of each scene with the mean pattern of clear Tier 1 scenes of the season, at every
-shift. It checks all TM scenes, all Tier 2 scenes, the scenes that serve as reference and the 40 clearest Tier 1 scenes
-of each later sensor. The scene table `lss_final.csv` holds what later steps need:
+shift. It checks all TM scenes, all Tier 2 scenes, the scenes that serve as reference (Landsat 8-9 where possible) and
+the 40 clearest Tier 1 scenes of each later sensor in the snow-free season. The scene table `lss_final.csv` holds what
+later steps need:
 
 | Column | Meaning |
 |---|---|
