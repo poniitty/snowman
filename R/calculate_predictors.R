@@ -17,57 +17,11 @@ calc_static_predictors <- function(image_df, site_name, base_landsat_dir) {
   aoi <- sf::st_bbox(r) %>% sf::st_as_sfc() %>% sf::st_buffer(100) %>% sf::st_bbox() %>% sf::st_as_sfc() %>% sf::st_as_sf()
   {
     # Copernicus GLO-30 DEM (earlier versions: ALOS World 3D DSM)
-    s_obj <- stac("https://planetarycomputer.microsoft.com/api/stac/v1/")
     dem <- download_dem30(as.numeric(st_bbox(aoi)), st_crs(aoi)$wkt, predictor_dir)
 
-    # ESA WorldCover from STAC
-    it_obj <- s_obj %>%
-      stac_search(collections = "esa-worldcover",
-                  bbox = st_bbox(aoi %>% st_transform(4326)),
-                  datetime = stac_datetime("2021-01-01", "2021-12-31"),
-                  limit = 1000) %>%
-      get_request()
-    
-    juuh <- lapply(it_obj$features, function(ft) {
-      full_url <- make_vsicurl_url_esa(assets_url(ft) %>% sort)
-      full_url <- full_url[endsWith(full_url, "_Map.tif")]
-      file_names <- gsub("TIF$", "tif", basename(full_url))
-      
-      juuh <- lapply(seq_len(length(full_url)), function(nr) {
-        suppressMessages({
-          suppressWarnings({
-            e <- try({
-              gdal_utils(
-                "warp",
-                source = full_url[[nr]],
-                destination = paste0(predictor_dir, "/", file_names[[nr]]),
-                options = c(
-                  "-t_srs", st_crs(aoi)$wkt,
-                  "-te", st_bbox(aoi),
-                  "-tr", c(10, 10)
-                )
-              )
-            }, silent = TRUE)
-          })
-        })
-        
-        if (class(e)[[1]] == "try-error") {
-          return(FALSE)
-        } else {
-          return(TRUE)
-        }
-      })
-    })
-    
-    esas <- list.files(predictor_dir, pattern = "_Map.tif", full.names = TRUE)
-    esas <- lapply(esas, function(x) {
-      esa <- rast(x)
-      esa[esa == 0] <- NA
-      return(esa)
-    })
-    
-    esa <- sprc(esas)
-    esa <- mosaic(esa, fun = "max")
+    # ESA WorldCover 2021, every tile warped to 10 m on the images' projection
+    e <- st_bbox(aoi)
+    esa <- download_worldcover(aoi, c("-t_srs", st_crs(aoi)$wkt, "-te", as.character(as.numeric(e)), "-tr", "10", "10"), predictor_dir)
     esa[esa < 0] <- 0
     esa[is.na(esa)] <- 0
     
@@ -76,6 +30,7 @@ calc_static_predictors <- function(image_df, site_name, base_landsat_dir) {
     esaw[esaw != 1] <- 0
     esaw <- terra::aggregate(esaw, 3, mean)
     esaw <- round(terra::project(esaw, r),3)
+    names(esaw) <- "esaw"
     
     suppressMessages({
       suppressWarnings({
@@ -86,6 +41,7 @@ calc_static_predictors <- function(image_df, site_name, base_landsat_dir) {
     
     esa <- terra::aggregate(esa, 3, getmode)
     esa <- terra::project(esa, r, method = "near")
+    names(esa) <- "esalc"
     
     suppressMessages({
       suppressWarnings({
@@ -105,12 +61,36 @@ calc_static_predictors <- function(image_df, site_name, base_landsat_dir) {
     
     writeRaster(dem, paste0(predictor_dir, "/COPDEM.tif"), overwrite = TRUE)
 
-    unlink(list.files(predictor_dir, pattern = "_Map.tif", full.names = TRUE))
-    
   }
   
   
   invisible(predictor_dir)
+}
+
+# Internal: ESA WorldCover 2021 for the area `aoi` (sf): every tile that the catalogue has for it, warped with `options`, joined
+# (missing: NA). All of them must be read: a tile that is left out would be an area without land cover. Returns an in-memory
+# SpatRaster.
+download_worldcover <- function(aoi, options, tmp_dir) {
+  bb <- as.numeric(sf::st_bbox(sf::st_transform(aoi, 4326)))
+  it_obj <- stac_with_retry(function() {
+    rstac::stac(stac_url()) %>%
+      rstac::stac_search(collections = "esa-worldcover", bbox = bb, datetime = stac_datetime("2021-01-01", "2021-12-31"), limit = 1000) %>%
+      rstac::get_request()
+  }, label = "The search in the catalogue esa-worldcover")
+  hrefs <- unique(unlist(lapply(it_obj$features, function(ft) { u <- sort(rstac::assets_url(ft)); u[endsWith(u, "_Map.tif")] })))
+  if (!length(hrefs)) stop("No ESA WorldCover tiles found for the area", call. = FALSE)
+  files <- tempfile(rep("esa_", length(hrefs)), tmp_dir, "_Map.tif")
+  on.exit(unlink(files), add = TRUE)
+  watch <- new_watch()
+  tiles <- lapply(seq_along(hrefs), function(k) {
+    read_tiles(hrefs[k], "esa-worldcover", function(url) {
+      sf::gdal_utils("warp", source = url, destination = files[k], options = c(options, "-overwrite"), quiet = TRUE)
+      x <- terra::rast(files[k]) * 1                                   # into memory
+      x[x == 0] <- NA
+      x
+    }, "The land cover map", watch)
+  })
+  if (length(tiles) > 1) terra::mosaic(terra::sprc(tiles), fun = "max") else tiles[[1]]
 }
 
 # Internal: are the static predictors there? (Sites of earlier versions with only ALOSDEM.tif get the
@@ -411,22 +391,6 @@ calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source =
 stac_datetime <- function(start_date, end_date) {
   paste0(format(as.Date(start_date), "%Y-%m-%d"), "T00:00:00Z/",
          format(as.Date(end_date), "%Y-%m-%d"), "T23:59:59Z")
-}
-
-# Internal Function to Create a Base URL with Microsoft Planetary Computer
-make_vsicurl_url_dem <- function(base_url, collection = "cop-dem-glo-30") {
-  paste0("/vsicurl", "?pc_url_signing=yes", "&pc_collection=", collection, "&url=", base_url)
-}
-
-# Internal Function to Create a Base URL with Microsoft Planetary Computer
-make_vsicurl_url_esa <- function(base_url) {
-  paste0(
-    "/vsicurl", 
-    "?pc_url_signing=yes",
-    "&pc_collection=esa-worldcover",
-    "&url=",
-    base_url
-  )
 }
 
 # Internal: one flag (bit, counted from 0) of Landsat Collection 2 QA_PIXEL values as 0 / 1; 0 where there is

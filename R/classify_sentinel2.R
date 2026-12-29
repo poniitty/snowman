@@ -398,7 +398,6 @@ s2_terra_memory <- function(memmax) {
 s2_static_predictors <- function(tmpl, predictor_dir) {
   aoi <- sf::st_as_sf(sf::st_as_sfc(sf::st_bbox(tmpl)))
   aoi30 <- sf::st_as_sf(sf::st_as_sfc(sf::st_bbox(sf::st_buffer(aoi, 100))))
-  s_obj <- rstac::stac("https://planetarycomputer.microsoft.com/api/stac/v1/")
 
   # Copernicus GLO-30 DEM: one virtual mosaic, warped in one step to 30 m (as in calc_predictors())
   dem30 <- download_dem30(as.numeric(sf::st_bbox(aoi30)), terra::crs(tmpl), predictor_dir)
@@ -406,37 +405,13 @@ s2_static_predictors <- function(tmpl, predictor_dir) {
   terra::writeRaster(dem30, file.path(predictor_dir, "COPDEM30.tif"), overwrite = TRUE)
 
   # ESA WorldCover 2021, warped tile by tile onto the image grid (10 m), mosaicked with max
-  it_obj <- stac_with_retry(function() {
-    s_obj %>%
-      rstac::stac_search(collections = "esa-worldcover", bbox = as.numeric(sf::st_bbox(sf::st_transform(aoi30, 4326))),
-                         datetime = stac_datetime("2021-01-01", "2021-12-31"), limit = 1000) %>%
-      rstac::get_request()
-  }, label = "STAC search esa-worldcover")
-  esa_urls <- unlist(lapply(it_obj$features, function(ft) {
-    u <- make_vsicurl_url_esa(sort(rstac::assets_url(ft)))
-    u[endsWith(u, "_Map.tif")]
-  }))
-  e <- terra::ext(tmpl)
-  esas <- lapply(seq_along(esa_urls), function(k) {
-    f <- file.path(predictor_dir, paste0("esa_", k, "_Map.tif"))
-    ok <- try(sf::gdal_utils("warp", source = esa_urls[k], destination = f,
-                             options = c("-t_srs", terra::crs(tmpl),
-                                         "-te", e$xmin, e$ymin, e$xmax, e$ymax,
-                                         "-tr", terra::res(tmpl), "-r", "near", "-overwrite")),
-              silent = TRUE)
-    if (inherits(ok, "try-error")) return(NULL)
-    x <- terra::rast(f) * 1
-    x[x == 0] <- NA
-    x
-  })
-  esas <- Filter(Negate(is.null), esas)
-  if (length(esas) == 0) stop("No ESA WorldCover tiles could be read")
-  esa <- if (length(esas) > 1) terra::mosaic(terra::sprc(esas), fun = "max") else esas[[1]]
+  e <- as.vector(terra::ext(tmpl))
+  esa <- download_worldcover(aoi30, c("-t_srs", terra::crs(tmpl), "-te", as.character(e[c(1, 3, 2, 4)]),
+                                      "-tr", as.character(terra::res(tmpl)), "-r", "near"), predictor_dir)
   esa <- terra::resample(esa, tmpl, method = "near")   # exact grid (no-op when already aligned)
   esa[esa < 0] <- 0
   esa[is.na(esa)] <- 0
   names(esa) <- "esalc"
-  unlink(list.files(predictor_dir, pattern = "_Map.tif$", full.names = TRUE))
   terra::writeRaster(esa, file.path(predictor_dir, "ESALC.tif"), overwrite = TRUE, datatype = "INT1U")
 
   esaw <- terra::focal(esa == 80, 3, "mean", na.rm = TRUE)   # 30 m water proportion, as for Landsat

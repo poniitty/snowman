@@ -47,7 +47,7 @@ repair_landsat_qa <- function(site_name, base_landsat_dir, repair = TRUE, min_sh
   ff <- file.path(img_dir, "lss_final.csv")
   lss <- if (file.exists(ff)) readr::read_csv(ff, show_col_types = FALSE) else NULL
   offset <- function(v) {
-    x <- if (is.null(lss) || !v %in% names(lss)) 0 else as.numeric(lss[[v]][match(out$file, lss$file)])
+    x <- if (is.null(lss) || !v %in% names(lss)) rep(0, nrow(out)) else as.numeric(lss[[v]][match(out$file, lss$file)])
     ifelse(is.na(x), 0, x)
   }
   tmp_dir <- file.path(img_dir, "repair_tmp"); dir.create(tmp_dir, showWarnings = FALSE)
@@ -55,7 +55,8 @@ repair_landsat_qa <- function(site_name, base_landsat_dir, repair = TRUE, min_sh
   new <- file.path(tmp_dir, out$file)
   got <- fetch_scenes(out$file, offset("geo_dx"), offset("geo_dy"), new, geo_grid(file.path(img_dir, files[1])), workers)
   ok <- vapply(got, isTRUE, logical(1))
-  for (i in which(!ok)) message("  could not download ", out$file[i], " again: ", trimws(as.character(got[[i]])[1]))
+  if (any(!ok)) message("  ", sum(!ok), " image(s) could not be downloaded again and stay as they are (the next call tries them again), e.g. ",
+                        out$file[which(!ok)[1]], ": ", trimws(as.character(got[[which(!ok)[1]]])[1]))
   out$repaired <- ok
   for (i in which(ok)) out$repaired[i] <- file.rename(new[i], file.path(img_dir, out$file[i])) &&
     qa_invalid_share(file.path(img_dir, out$file[i])) < min_share

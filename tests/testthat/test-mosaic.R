@@ -72,3 +72,27 @@ test_that("images with averaged flags are found", {
   expect_equal(x$file, bad)
   expect_equal(x$share, 1 / 3, tolerance = 1e-3)
 })
+
+test_that("several images are repaired, also at a site without the columns of the geolocation check", {
+  s <- fake_site(); f <- paste0("LC08_L2SP_196011_", c("20200531", "20200616"), "_20200825_02_T1_100830GMT.tif")
+  r <- terra::rast(file.path(s$img, s$files[1])); q <- r[["QA_PIXEL"]]
+  r[["QA_PIXEL"]] <- terra::ifel(terra::init(q, "row") > 20, 10912, q)
+  for (x in f) terra::writeRaster(r, file.path(s$img, x), datatype = "INT2U", NAflag = 0)
+  table <- data.frame(file = c(s$files, f), date = "2020-05-31", satid = "LC08")
+  write.csv(table, file.path(s$img, "lss_final.csv"), row.names = FALSE)
+  at <- list()
+  local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = function(file, dx, dy, out, grid, one_row) {
+    at[[file]] <<- c(dx, dy)
+    file.copy(file.path(s$img, s$files[1]), out)
+    TRUE
+  })
+  x <- suppressMessages(repair_landsat_qa(s$site, s$base))
+  expect_setequal(x$file, f); expect_equal(x$repaired, c(TRUE, TRUE)); expect_equal(at[f], stats::setNames(list(c(0, 0), c(0, 0)), f))
+  expect_equal(nrow(suppressMessages(repair_landsat_qa(s$site, s$base))), 0)
+  expect_false(dir.exists(file.path(s$img, "repair_tmp")))
+  # with offsets of the geolocation check
+  for (x in f) terra::writeRaster(r, file.path(s$img, x), datatype = "INT2U", NAflag = 0, overwrite = TRUE)
+  table$geo_dx <- c(0, 0, 3, NA); table$geo_dy <- c(0, 0, -2, NA); write.csv(table, file.path(s$img, "lss_final.csv"), row.names = FALSE)
+  suppressMessages(repair_landsat_qa(s$site, s$base))
+  expect_equal(at[f], stats::setNames(list(c(3, -2), c(0, 0)), f))
+})

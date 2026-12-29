@@ -61,6 +61,41 @@ test_that("the downloaded images end up in the scene table, also after an interr
   expect_equal(as.data.frame(search_image_df("fake", base)), as.data.frame(z), ignore_attr = TRUE)
 })
 
+test_that("with many missing scenes the function stops after it has saved the others, and goes on at the next call", {
+  base <- tempfile("site"); on.exit(unlink(base, recursive = TRUE)); img <- file.path(base, "fake", "imagery")
+  one <- "LC08_L2SP_196011_20200515_20200825_02_T1_100830GMT.tif"
+  lost <- dplyr::tibble(file = sprintf("LC08_L2SP_196011_201906%02d_20200825_02_T1_100830GMT.tif", 1:8), status = "NETWORK", attempts = 3L,
+                        message = "LC08_x_SR_B1: HTTP 503", round = 2L)
+  expect_error(site_with(base, list(image(one)), failed = lost), "8 of 9 scenes \\(89 %\\) could not be downloaded: 8 not reached.*HTTP 503")
+  expect_equal(readr::read_csv(file.path(img, "lss_final.csv"), show_col_types = FALSE)$file, one)
+  log <- read.csv(file.path(img, "download_log.csv")); expect_equal(as.vector(table(log$status)), c(8, 1))
+  x <- site_with(base, list(), max_failed = 1)                         # nothing new this time
+  expect_equal(x$file, one)
+  expect_error(site_with(tempfile("empty"), list(image(one)), failed = lost[1:5, ]), NA)          # up to five scenes are accepted
+  y <- site_with(tempfile("more"), list(image(one)), failed = lost, max_failed = 1)
+  expect_equal(y$file, one); expect_equal(attr(y, "failed")$message, lost$message)
+})
+
+test_that("catalogue data that a killed run left out are filled at the next call", {
+  base <- tempfile("site"); on.exit(unlink(base, recursive = TRUE)); img <- file.path(base, "fake", "imagery")
+  one <- "LC08_L2SP_196011_20200515_20200825_02_T1_100830GMT.tif"
+  item <- list(id = "LC08_L2SP_196011_20200515_02_T1", properties = list(created = "2020-08-25T00:00:00Z", datetime = "2020-05-15T10:08:30Z",
+                                                                         `eo:cloud_cover` = 12.5, `view:sun_elevation` = 38.2))
+  expect_equal(as.list(item_meta(list(item, item), landsat_item_file, one)), list(id = "1", file = one, DATE_ACQUIRED = "2020-05-15",
+                                                                                 CLOUD_COVER = "12.5", SUN_ELEVATION = "38.2", item = 1L))
+  expect_equal(nrow(item_meta(list(), landsat_item_file, one)), 0); expect_equal(nrow(item_meta(list(item), landsat_item_file, "other")), 0)
+  t <- dplyr::tibble(file = c("a", "b", "c"), SUN_ELEVATION = c("1", NA, NA), x = NA)
+  m <- dplyr::tibble(file = c("c", "a", "b"), SUN_ELEVATION = c("3", "9", NA))
+  expect_equal(fill_from_meta(t, m, c("SUN_ELEVATION", "none"))$SUN_ELEVATION, c("1", NA, "3")); expect_null(fill_from_meta(NULL, m, "x"))
+  dir.create(img, recursive = TRUE); fake_image(img, one)              # an image of a run that was killed
+  known <- item_meta(list(item), landsat_item_file, one)[, 1:5]
+  local_mocked_bindings(extract_landsat_stac = function(...) list(meta = NULL, log = NULL, known = known))
+  run <- function() suppressMessages(extract_landsat(aoi = list(lon = 21, lat = 68.5), site_name = "fake", base_landsat_dir = base))
+  x <- run(); expect_equal(x$SUN_ELEVATION, 38.2); expect_equal(x$CLOUD_COVER, 12.5)
+  f <- file.path(img, "lss_final.csv"); y <- read.csv(f); y$SUN_ELEVATION <- NA; write.csv(y, f, row.names = FALSE, na = "NA"); unlink(file.path(img, "lss.csv"))
+  expect_equal(run()$SUN_ELEVATION, 38.2); expect_equal(read.csv(f)$SUN_ELEVATION, 38.2)
+})
+
 test_that("no function of the package is defined twice", {
   # a second definition silently replaces the first one, in the order of the file names
   d <- test_path("..", "..", "R")

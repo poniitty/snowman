@@ -591,6 +591,10 @@ geo_solve <- function(sc, info, todo, waiting, chk, grid, tmp_dir, redownload, w
         why <- vapply(got[!ok], function(e) substr(as.character(e)[1], 1, 200), "")
         message("    ", sum(!ok), " download(s) failed, e.g. ", sc$file[todo[go[!ok][1]]], ": ", why[1])
       }
+      if (isTRUE(attr(got, "no_archive"))) {
+        message("  the image archive does not answer: the other displaced scenes are moved in their files, and downloaded by the next run")
+        redownload <- FALSE
+      }
     }
     mv <- which(!ok & !again[go])                                      # (a double image cannot be repaired in its file)
     if (length(mv)) {
@@ -667,13 +671,25 @@ geo_solve <- function(sc, info, todo, waiting, chk, grid, tmp_dir, redownload, w
 # Downloading a scene at its place
 # --------------------------------------------------------------------------
 
-# Internal: fetch_scene() for several scenes, in parallel. TRUE or the error message for each.
+# Internal: fetch_scene() for several scenes, in parallel, with the retries of download_rounds(). TRUE or the error message for
+# each; attribute "no_archive": the archive was busy or out of reach for too long.
 fetch_scenes <- function(files, dx, dy, out, grid, workers = 1, one_row = rep(FALSE, length(files))) {
-  restore <- use_workers(max(1L, min(as.integer(workers), length(files))))
+  restore <- use_workers(max(1L, min(as.integer(workers), length(files))), network = TRUE)
   on.exit(restore(), add = TRUE)
-  future.apply::future_lapply(seq_along(files), function(k)
-    tryCatch(fetch_scene(files[k], dx[k], dy[k], out[k], grid, one_row[k]), error = function(e) conditionMessage(e)),
-    future.seed = TRUE, future.packages = "terra", future.scheduling = FALSE)
+  jobs <- lapply(seq_along(files), function(k) list(file = files[k], dx = dx[k], dy = dy[k], out = out[k], one_row = one_row[k]))
+  x <- download_rounds(jobs, fetch_one, list(grid = grid), image_dir = dirname(out[1]), file_fun = function(j) basename(j$file),
+                       href_fun = function(j) stac_url(), max_failed = 1)          # (a step goes on without the scenes that fail)
+  res <- lapply(seq_along(files), function(k) if (x$status[k] == "SUCCESS") TRUE else x$message[k])
+  attr(res, "no_archive") <- any(x$status == "NETWORK") && !any(x$status == "SUCCESS")
+  res
+}
+
+# Internal: one job of fetch_scenes(), as download_rounds() wants it
+fetch_one <- function(job, grid) {
+  x <- tryCatch(suppressMessages(fetch_scene(job$file, job$dx, job$dy, job$out, grid, job$one_row)), error = function(e) e)
+  dplyr::tibble(file = basename(job$file), attempts = 1L,
+                status = if (isTRUE(x)) "SUCCESS" else if (inherits(x, "snowman_download")) x$status else "ERROR",
+                message = if (isTRUE(x)) "" else substr(conditionMessage(x), 1, 500))
 }
 
 # Internal: downloads a scene (all WRS rows of its pass that the area needs) so that the content that lies dx
@@ -693,12 +709,12 @@ fetch_scene <- function(file, dx, dy, out, grid, one_row = FALSE) {
   around <- box(c(0, 0))
   if (any(offset != 0))
     around <- sf::st_as_sf(sf::st_as_sfc(sf::st_bbox(c(sf::st_geometry(around), sf::st_geometry(box(offset))))))
-  it <- stac_search_all("landsat-c2-l2", around, day, day)
+  it <- stac_search_all("landsat-c2-l2", around, day, day, new_watch(first = 10, max_wait = 1))   # (long waits: download_rounds())
   it <- suppressWarnings(rstac::items_filter(it, filter_fn = function(x) {              # (warns where nothing is left)
     x$properties$platform == sat_map[[p[1]]] &&
       sprintf("%03d", as.integer(x$properties$`landsat:wrs_path`)) == substr(p[3], 1, 3)
   }))
-  if (!length(it$features)) stop("the pass was not found in the catalogue")
+  if (!length(it$features)) stop_download("BROKEN", "the pass was not found in the catalogue")
   it <- rstac::assets_select(it, asset_names = c("coastal", "blue", "green", "red", "nir08", "swir16", "swir22",
                                                  "lwir", "lwir11", "qa_pixel", "qa_radsat"))
   row <- vapply(it$features, function(x) sprintf("%03d", as.integer(x$properties$`landsat:wrs_row`)), "")
@@ -709,10 +725,8 @@ fetch_scene <- function(file, dx, dy, out, grid, one_row = FALSE) {
     d <- file.path(tmp, name); dir.create(d, showWarnings = FALSE)
     x <- process_feature(it$features[[k]], area_landsat_dir = d, aoi = box(c(0, 0)), exte = grid$ext, reso = grid$res,
                          offset = o)
-    if (!x$status %in% c("SUCCESS", "EXISTS")) {
-      if (grepl("do not overlap|no overlap|extents do not", x$message)) return(NULL)
-      stop(x$message)
-    }
+    if (x$status == "NO_OVERLAP") return(NULL)
+    if (!x$status %in% c("SUCCESS", "EXISTS")) stop_download(x$status, x$message)
     f <- file.path(d, x$file)
     if (all(is.na(terra::values(terra::rast(f)[[4]], mat = FALSE)))) NULL else f
   }
@@ -736,7 +750,7 @@ fetch_scene <- function(file, dx, dy, out, grid, one_row = FALSE) {
     if (mean(rowSums(vapply(got, function(g) !is.na(terra::values(terra::rast(g)[[4]], mat = FALSE)), logical(grid$nr * grid$nc)))
              > 0) >= 0.999) break
   }
-  if (!length(got)) stop("no data in the area")
+  if (!length(got)) stop_download("BROKEN", "no data in the area")
   join_rows(got, out)
   chk <- terra::rast(out)
   if (terra::nrow(chk) != grid$nr || terra::ncol(chk) != grid$nc || !isTRUE(all.equal(unname(as.vector(terra::ext(chk))), grid$ext)))
