@@ -1,3 +1,9 @@
+# snowman 0.3.1 (2026-12-29)
+
+* `locate_landsat()` called with the scene table (`locate_landsat(image_df, ...)`, as in the README) checks the whole
+  site, also the Tier 2 scenes that version 0.2.1 or earlier had set aside. Version 0.3.0 left those out, although
+  they are the ones that the new check can bring back; it checked them only when called without `image_df`.
+
 # snowman 0.3.0 (2026-12-29)
 
 ## One geolocation check for snowman, kinos and ruska

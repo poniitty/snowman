@@ -228,7 +228,8 @@ test_that("double images are downloaded again, results of the old check are repl
   writeLines("file,status,quadrants\nx,no match,-", s$log)
 
   local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = geo_archive(s, fail = f[["double"]]))
-  quiet(r <- locate_landsat(NULL, s$site, s$base))
+  # called with the scene table, which stands for the whole site: the scene that the old check dropped is not in it
+  quiet(r <- locate_landsat(search_image_df(s$site, s$base), s$site, s$base))
   g <- in_files(r, f)
   expect_equal(g$geo_status, c(NA, "relocated", "relocated", "in place"))
   expect_equal(g$geo_dx, c(NA, 30, 8, 0))

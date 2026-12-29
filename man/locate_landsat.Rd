@@ -15,8 +15,9 @@ locate_landsat(
 )
 }
 \arguments{
-\item{image_df}{Check only these scenes (a data frame with a column \code{file}, such as the scene table of
-\code{\link[=extract_landsat]{extract_landsat()}}). Default: all scenes of the site.}
+\item{image_df}{Check only these scenes (a data frame with a column \code{file}). Default, and with the whole scene
+table of the site (as from \code{\link[=extract_landsat]{extract_landsat()}} or \code{\link[=search_image_df]{search_image_df()}}): all scenes of the site, also those that
+were set aside earlier.}
 
 \item{site_name, base_landsat_dir}{As in \code{\link[=extract_landsat]{extract_landsat()}}.}
 

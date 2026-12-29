@@ -48,8 +48,9 @@
 #' **Repeated runs** check only scenes that are new, or whose download failed. Scenes that were checked or set aside
 #' by snowman up to 0.2.1 are checked again once.
 #'
-#' @param image_df Check only these scenes (a data frame with a column `file`, such as the scene table of
-#'   [extract_landsat()]). Default: all scenes of the site.
+#' @param image_df Check only these scenes (a data frame with a column `file`). Default, and with the whole scene
+#'   table of the site (as from [extract_landsat()] or [search_image_df()]): all scenes of the site, also those that
+#'   were set aside earlier.
 #' @param site_name,base_landsat_dir As in [extract_landsat()].
 #' @param redownload Download displaced scenes again. With `FALSE` their content is only moved in the file.
 #' @param set_aside Move Tier 2 TM and Landsat 7 scenes whose place stays unknown to
@@ -99,11 +100,13 @@ locate_landsat <- function(image_df = NULL, site_name, base_landsat_dir, redownl
   log_file <- file.path(site_dir, "geolocation_landsat.csv")
   log <- geo_read_log(log_file)
   waiting <- sc$file %in% log$file[grepl("download", log$action) & grepl("failed|not downloaded", log$action)]
-  asked <- if (is.null(image_df)) rep(TRUE, nrow(sc)) else sc$file %in% image_df$file
+  named <- if (is.null(image_df)) rep(FALSE, nrow(sc)) else sc$file %in% image_df$file
+  # the whole scene table stands for the whole site: the scenes set aside earlier are not in it, but belong to it
+  asked <- if (is.null(image_df) || all(named[!sc$aside])) rep(TRUE, nrow(sc)) else named
   known <- sc$geo_version %in% 2 & !force
 
   # taken back: scenes set aside earlier because their place is unknown (double images only when asked for)
-  back <- asked & sc$aside & sc$on_disk & known & !set_aside & (sc$geo_reason %in% "no place found" | !is.null(image_df))
+  back <- asked & sc$aside & sc$on_disk & known & !set_aside & (sc$geo_reason %in% "no place found" | named)
   if (any(back)) {
     message(sum(back), " scene(s) taken back from ", aside_dir)
     sc$geo_status[back] <- "unverified"; sc$geo_reason[back] <- NA; sc$aside[back] <- FALSE
