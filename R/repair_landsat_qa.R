@@ -43,6 +43,7 @@ repair_landsat_qa <- function(site_name, base_landsat_dir, repair = TRUE, min_sh
   out <- out[order(-out$share), ]
   rownames(out) <- NULL
   if (!repair) return(invisible(out))
+  if (!archive_reachable()) stop("The image archive cannot be reached: no image has been repaired", call. = FALSE)
   ff <- file.path(img_dir, "lss_final.csv")
   lss <- if (file.exists(ff)) readr::read_csv(ff, show_col_types = FALSE) else NULL
   offset <- function(v) {

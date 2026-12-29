@@ -41,6 +41,16 @@ stac_search_all <- function(collection, aoi, start_date, end_date, max_retries =
   }, max_retries = max_retries, label = paste("STAC search", collection))
 }
 
+# Internal: does the image archive answer? One small request, tried twice. stac_with_retry() goes on for five minutes,
+# which is right for a busy archive, but not once per scene on a computer without a connection.
+archive_reachable <- function(wait = 5) {
+  ask <- function() tryCatch({
+    rstac::get_request(rstac::stac("https://planetarycomputer.microsoft.com/api/stac/v1/"))
+    TRUE
+  }, error = function(e) FALSE)
+  ask() || { Sys.sleep(wait); ask() }
+}
+
 # Internal: areas (m2) of geometries in degrees, measured in the projected CRS `crs` (the site's UTM zone).
 # sf::st_area() measures degrees with the package lwgeom while s2 is switched off, as it is where the footprints
 # are cut, and stops where lwgeom is not installed.

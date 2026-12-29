@@ -54,7 +54,7 @@ test_that("scenes of all kinds are put in place, and what cannot be placed is se
     scene("late", dx = 0.3, dy = -0.2)))
   img <- function(k) file.path(s$img, f[[k]])
   before <- geo_read(img("fine"))$x
-  local_mocked_bindings(fetch_scene = geo_archive(s))
+  local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = geo_archive(s))
 
   expect_message(r <- locate_landsat(NULL, s$site, s$base), "references from 11 scenes")
   expect_equal(unname(status(r, f[c("fine", "small", "half", "late")])), rep("in place", 4))
@@ -103,7 +103,7 @@ test_that("scenes of all kinds are put in place, and what cannot be placed is se
   geo_image(file.path(s$img, new), geo_view(w, "summer", dx = 9, dy = 9), seed = 50)
   s$cases <- c(s$cases, list(list(file = new, season = "summer", dx = 9, dy = 9)))
   quiet(search_image_df(s$site, s$base))
-  local_mocked_bindings(fetch_scene = geo_archive(s))
+  local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = geo_archive(s))
   expect_message(r2 <- locate_landsat(NULL, s$site, s$base), "Finding the place of 1 of 23")
   expect_equal(status(r2, new), "relocated")
   expect_equal(file.mtime(file.path(s$img, r$file)), t0)
@@ -128,7 +128,7 @@ test_that("without a connection displaced scenes are moved in their file and dow
   f <- t2(c("1990-07-12", "1991-07-12"))
   s <- geo_site(w, list(list(file = f[1], season = "summer", dx = 20, dy = -8),
                         list(file = f[2], season = "summer", dx = -13, dy = 5)))
-  local_mocked_bindings(fetch_scene = geo_archive(s, fail = f[1]))
+  local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = geo_archive(s, fail = f[1]))
   quiet(r <- locate_landsat(NULL, s$site, s$base))
   expect_equal(status(r, f), rep("relocated", 2))
   expect_equal(r$geo_dx[match(f, r$file)], c(20, -13))
@@ -138,12 +138,34 @@ test_that("without a connection displaced scenes are moved in their file and dow
   action <- function() { x <- read.csv(s$log); x$action[x$file == f[1]] }
   expect_match(action(), "download failed")
 
-  local_mocked_bindings(fetch_scene = geo_archive(s))
+  local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = geo_archive(s))
   expect_message(r <- locate_landsat(NULL, s$site, s$base), "Finding the place of 1 of 12")
   expect_equal(r$fill_proportion[r$file == f[1]], 0)
   expect_equal(offsets(r, f[1]), c(20, -8))
   expect_equal(action(), "downloaded again")
   expect_message(locate_landsat(NULL, s$site, s$base), "No scenes to check")
+})
+
+test_that("no download is tried when the archive does not answer", {
+  w <- geo_world()
+  f <- t2(c("1990-07-12", "1991-07-12"))
+  s <- geo_site(w, list(list(file = f[1], season = "summer", dx = 20, dy = -8),
+                        list(file = f[2], season = "summer", dx = -13, dy = 5)))
+  tried <- 0
+  local_mocked_bindings(archive_reachable = function() FALSE,
+                        fetch_scene = function(...) { tried <<- tried + 1; stop("no connection") })
+  expect_message(r <- locate_landsat(NULL, s$site, s$base), "archive cannot be reached")
+  expect_equal(tried, 0)
+  expect_equal(status(r, f), rep("relocated", 2))
+  expect_equal(r$geo_dx[match(f, r$file)], c(20, -13))
+  expect_match(read.csv(s$log)$action[match(f, read.csv(s$log)$file)], "not downloaded")
+  # still no connection: the scenes wait on, as they are
+  quiet(r <- locate_landsat(NULL, s$site, s$base))
+  expect_equal(status(r, f), rep("relocated", 2)); expect_equal(r$geo_dx[match(f, r$file)], c(20, -13))
+  local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = geo_archive(s))
+  expect_message(r <- locate_landsat(NULL, s$site, s$base), "Finding the place of 2 of 12")
+  expect_equal(r$fill_proportion[match(f, r$file)], c(0, 0))
+  expect_equal(r$geo_dx[match(f, r$file)], c(20, -13))
 })
 
 test_that("a missing terrain correction is found and added", {
@@ -156,7 +178,7 @@ test_that("a missing terrain correction is found and added", {
                         list(file = f[3], season = "summer")))
   at <- geo_grid(file.path(s$img, f[1]))
   expect_equal(unname(relief_shift(193, at$lon, at$lat)), unname(g), tolerance = 0.1)
-  local_mocked_bindings(fetch_scene = geo_archive(s))
+  local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = geo_archive(s))
   quiet(r <- locate_landsat(NULL, s$site, s$base))
   m <- match(f, r$file)
   expect_equal(r$geo_status[m], c("in place", "relocated", "in place"))
@@ -205,7 +227,7 @@ test_that("double images are downloaded again, results of the old check are repl
   writeLines("file,date,satid,fill_proportion,cloud_proportion,clear_proportion", file.path(s$img, "lss_rejected.csv"))
   writeLines("file,status,quadrants\nx,no match,-", s$log)
 
-  local_mocked_bindings(fetch_scene = geo_archive(s, fail = f[["double"]]))
+  local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = geo_archive(s, fail = f[["double"]]))
   quiet(r <- locate_landsat(NULL, s$site, s$base))
   g <- in_files(r, f)
   expect_equal(g$geo_status, c(NA, "relocated", "relocated", "in place"))
@@ -217,7 +239,7 @@ test_that("double images are downloaded again, results of the old check are repl
   for (k in c("old", "aside", "t1")) expect_gt(agrees(file.path(s$img, f[[k]]), truth), 0.98)
 
   # the download of the double image works at the next run
-  local_mocked_bindings(fetch_scene = geo_archive(s))
+  local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = geo_archive(s))
   quiet(r <- locate_landsat(NULL, s$site, s$base))
   expect_equal(status(r, f[["double"]]), "in place")
   expect_equal(list.files(s$aside), character(0))
@@ -226,7 +248,7 @@ test_that("double images are downloaded again, results of the old check are repl
 
   # the rows cannot be laid on each other: still double after the download, so only the first row is taken
   asked <- logical(0)
-  local_mocked_bindings(fetch_scene = function(file, dx, dy, out, grid, one_row = FALSE) {
+  local_mocked_bindings(archive_reachable = function() TRUE, fetch_scene = function(file, dx, dy, out, grid, one_row = FALSE) {
     asked <<- c(asked, one_row)
     geo_image(out, if (one_row) truth else two, seed = 9)
     TRUE

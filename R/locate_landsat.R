@@ -569,6 +569,10 @@ geo_solve <- function(sc, info, todo, waiting, chk, grid, tmp_dir, redownload, w
   }
 
   # --- displaced scenes and double images: download again (or move the content in the file) ---
+  if (redownload && any(again | R$status == "displaced") && !archive_reachable()) {
+    message("  the image archive cannot be reached: displaced scenes are moved in their files, and downloaded by the next run")
+    redownload <- FALSE
+  }
   for (round in 1:4) {
     go <- which((again | (R$status == "displaced" & !double)) & tries < round)
     if (!length(go)) break
