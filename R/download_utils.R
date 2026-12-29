@@ -41,6 +41,21 @@ stac_search_all <- function(collection, aoi, start_date, end_date, max_retries =
   }, max_retries = max_retries, label = paste("STAC search", collection))
 }
 
+# Internal: does the image archive answer? One small request, tried twice. stac_with_retry() goes on for five minutes,
+# which is right for a busy archive, but not once per scene on a computer without a connection.
+archive_reachable <- function(wait = 5) {
+  ask <- function() tryCatch({
+    rstac::get_request(rstac::stac("https://planetarycomputer.microsoft.com/api/stac/v1/"))
+    TRUE
+  }, error = function(e) FALSE)
+  ask() || { Sys.sleep(wait); ask() }
+}
+
+# Internal: areas (m2) of geometries in degrees, measured in the projected CRS `crs` (the site's UTM zone).
+# sf::st_area() measures degrees with the package lwgeom while s2 is switched off, as it is where the footprints
+# are cut, and stops where lwgeom is not installed.
+area_m2 <- function(x, crs) as.numeric(sf::st_area(sf::st_transform(sf::st_geometry(x), crs)))
+
 # Internal: sensor of image files from their names ("landsat", "sentinel2" or NA)
 image_sensor <- function(files) {
   b <- basename(files)
@@ -253,16 +268,19 @@ closed_acquisitions <- function(image_dir, final_csv, rejected_csv, acq_of, fill
     tile_only <- is.na(rej$cloud_proportion) & suppressWarnings(as.numeric(rej$fill_proportion)) >= 0.99
     rej <- rej[!tile_only %in% TRUE, ]
   }
-  files <- unique(c(on_disk, fin$file, if (!is.null(rej) && "file" %in% names(rej)) rej$file))
+  rejected <- if ("file" %in% names(rej)) rej$file else character(0)
+  files <- unique(c(on_disk, fin$file, rejected))
   if (!length(files)) return(character(0))
   fill <- if (!is.null(fin) && "fill_proportion" %in% names(fin)) {
     suppressWarnings(as.numeric(fin$fill_proportion))[match(files, fin$file)]
   } else rep(NA_real_, length(files))
-  open <- files %in% on_disk & !files %in% rej$file & !is.na(fill) & fill >= fill_tol
-  # relocated by locate_landsat(): its rows were downloaded at the offset; new rows at the nominal place
-  # must not be mosaicked with it
+  open <- files %in% on_disk & !files %in% rejected & !is.na(fill) & fill >= fill_tol
+  # images that locate_landsat() moved or corrected: new rows at the nominal place must not be joined with them
   if (!is.null(fin) && "geo_status" %in% names(fin)) {
-    open <- open & !files %in% fin$file[fin$geo_status %in% "relocated"]
+    num <- function(v) { x <- if (v %in% names(fin)) suppressWarnings(as.numeric(fin[[v]])) else 0; ifelse(is.na(x), 0, x) }
+    moved <- fin$geo_status %in% "relocated" | num("geo_dx") != 0 | num("geo_dy") != 0 |
+      (if ("geo_terrain" %in% names(fin)) as.character(fin$geo_terrain) %in% "TRUE" else FALSE)
+    open <- open & !files %in% fin$file[moved]
   }
   a <- acq_of(files)
   unique(stats::na.omit(a[!open]))

@@ -44,3 +44,28 @@ screen_pool_size <- function(screen_workers, workers) {
   if (is.null(screen_workers)) return(NULL)
   max(1L, as.integer(screen_workers))
 }
+
+# Internal: the CPUs that this job may use (1, 2, ...), from its cpuset or the affinity of the R process; NULL
+# where unknown. On some clusters the environment binds the first OpenMP thread to one core, and every process
+# started from the session inherits that single core.
+job_cpus <- function() {
+  parse <- function(x) {
+    x <- trimws(x[1])
+    if (is.na(x) || !nzchar(x)) return(NULL)
+    v <- unlist(lapply(strsplit(x, ",")[[1]], function(r) {
+      ab <- suppressWarnings(as.integer(strsplit(r, "-")[[1]]))
+      if (length(ab) == 2) seq(ab[1], ab[2]) else ab
+    }))
+    v <- v[is.finite(v)]
+    if (length(v)) v + 1L                                              # the kernel counts from 0, R from 1
+  }
+  rd <- function(f) tryCatch(suppressWarnings(readLines(f, n = 1)), error = function(e) NA_character_)
+  cg <- tryCatch(sub("^[^:]*:[^:]*:", "", suppressWarnings(readLines("/proc/self/cgroup"))), error = function(e) character(0))
+  for (path in unique(c(file.path("/sys/fs/cgroup", cg, "cpuset.cpus.effective"), "/sys/fs/cgroup/cpuset.cpus.effective",
+                        file.path("/sys/fs/cgroup/cpuset", cg, "cpuset.cpus")))) {
+    v <- parse(rd(path))
+    if (length(v)) return(v)
+  }
+  st <- tryCatch(suppressWarnings(readLines("/proc/self/status")), error = function(e) character(0))
+  parse(sub("^Cpus_allowed_list:\\s*", "", grep("^Cpus_allowed_list:", st, value = TRUE)))
+}

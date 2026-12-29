@@ -122,4 +122,10 @@ Only the newly downloaded images are checked and added to \code{lss_final.csv}.
 Images of earlier runs that cover only part of the AOI (a tile or WRS row of their acquisition was
 not downloaded) are completed on a re-run: the missing parts are downloaded and mosaicked with
 them, and their old classifications are deleted so that they are classified again.
+
+Where the area lies in two WRS rows of a path, the rows of a pass are joined into one image. The first one, a
+Tier 1 row if there is one, sets the place and gives the name. The other one is laid on it by what the two show
+in their overlap, because a Tier 2 row can be displaced by kilometres, and fills only pixels without data.
+Whether the images are at their place on the ground is checked by \code{\link[=locate_landsat]{locate_landsat()}}, after
+\code{\link[=calc_static_predictors]{calc_static_predictors()}}.
 }

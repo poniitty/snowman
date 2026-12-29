@@ -8,24 +8,24 @@
 #'
 #' The function reads the `QA_PIXEL` layer of every image that is on disk and counts the values that
 #' Landsat Collection 2 never holds (a flag that disagrees with its confidence bits, or a reserved
-#' confidence). With `repair = TRUE` the rows of the affected acquisitions are downloaded again and mosaicked
-#' with the flags of the first row that has data; the image keeps its name, place and (for scenes moved by
-#' [locate_landsat()]) offset, and its classification is deleted. Then run [classify_landsat()] again, which
-#' classifies the repaired images only, and rebuild what was made from them (ruska's `build_cube()` notices the
-#' changed files).
+#' confidence). With `repair = TRUE` the rows of the affected acquisitions are downloaded again and joined
+#' with the flags of the row that each pixel comes from; the image keeps its name, place and (for scenes moved by
+#' [locate_landsat()]) offset, and its classification is deleted. Then run [locate_landsat()] and
+#' [classify_landsat()] again, which check and classify the repaired images only, and rebuild what was made from
+#' them (ruska's `build_cube()` notices the changed files).
 #'
 #' @param site_name,base_landsat_dir As in [extract_landsat()].
 #' @param repair Download the affected acquisitions again (otherwise they are only listed).
 #' @param min_share Smallest share of impossible values (of the pixels with data) for an image to count as
 #'   affected.
-#' @param workers Parallel R processes for reading the images.
+#' @param workers Parallel R processes for reading the images and for the downloads.
 #' @return A data frame with one row per affected image: `file`, `share` (impossible `QA_PIXEL` values) and,
 #'   with `repair = TRUE`, `repaired`; invisibly.
 #' @examples
 #' \dontrun{
 #' repair_landsat_qa("Kilpisjarvi", "/data/landsat", repair = FALSE)   # which images are affected?
-#' repair_landsat_qa("Kilpisjarvi", "/data/landsat")
-#' image_df <- search_image_df("Kilpisjarvi", "/data/landsat")
+#' repair_landsat_qa("Kilpisjarvi", "/data/landsat", workers = 4)
+#' image_df <- locate_landsat(site_name = "Kilpisjarvi", base_landsat_dir = "/data/landsat", workers = 4)
 #' classify_landsat(image_df, site_name = "Kilpisjarvi", base_landsat_dir = "/data/landsat", workers = 4)
 #' }
 #' @export
@@ -43,22 +43,29 @@ repair_landsat_qa <- function(site_name, base_landsat_dir, repair = TRUE, min_sh
   out <- out[order(-out$share), ]
   rownames(out) <- NULL
   if (!repair) return(invisible(out))
-  tmpl <- terra::rast(file.path(img_dir, files[1]))
+  if (!archive_reachable()) stop("The image archive cannot be reached: no image has been repaired", call. = FALSE)
   ff <- file.path(img_dir, "lss_final.csv")
   lss <- if (file.exists(ff)) readr::read_csv(ff, show_col_types = FALSE) else NULL
-  offset <- function(f, v) {
-    x <- if (is.null(lss) || !v %in% names(lss)) NA else lss[[v]][match(f, lss$file)]
-    if (is.na(x)) 0L else as.integer(x)
+  offset <- function(v) {
+    x <- if (is.null(lss) || !v %in% names(lss)) 0 else as.numeric(lss[[v]][match(out$file, lss$file)])
+    ifelse(is.na(x), 0, x)
   }
-  out$repaired <- FALSE
-  for (i in seq_len(nrow(out))) {
-    f <- out$file[i]
-    ok <- try(relocate_scene(f, offset(f, "geo_dx"), offset(f, "geo_dy"), img_dir, tmpl), silent = TRUE)
-    if (inherits(ok, "try-error")) {
-      message("  could not download ", f, " again: ", trimws(as.character(ok)))
-    } else out$repaired[i] <- qa_invalid_share(file.path(img_dir, f)) < min_share
+  tmp_dir <- file.path(img_dir, "repair_tmp"); dir.create(tmp_dir, showWarnings = FALSE)
+  on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
+  new <- file.path(tmp_dir, out$file)
+  got <- fetch_scenes(out$file, offset("geo_dx"), offset("geo_dy"), new, geo_grid(file.path(img_dir, files[1])), workers)
+  ok <- vapply(got, isTRUE, logical(1))
+  for (i in which(!ok)) message("  could not download ", out$file[i], " again: ", trimws(as.character(got[[i]])[1]))
+  out$repaired <- ok
+  for (i in which(ok)) out$repaired[i] <- file.rename(new[i], file.path(img_dir, out$file[i])) &&
+    qa_invalid_share(file.path(img_dir, out$file[i])) < min_share
+  drop_stale_classifications(img_dir, out$file[ok])
+  # their place is checked again: a correction made in the old file (terrain, stretch) is not in the new one
+  if (!is.null(lss) && "geo_version" %in% names(lss) && any(ok)) {
+    for (v in intersect(c("geo_version", "geo_terrain"), names(lss))) lss[[v]][lss$file %in% out$file[ok]] <- NA
+    readr::write_csv(lss, ff)
   }
-  message(sum(out$repaired), " image(s) repaired; run classify_landsat() again")
+  message(sum(out$repaired), " image(s) repaired; run locate_landsat() and classify_landsat() again")
   invisible(out)
 }
 

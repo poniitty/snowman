@@ -32,3 +32,12 @@ test_that("the sun position is right, also where the overpass falls on the previ
   s <- landsat_sun("LC08_L2SP_073089_20200114_20200823_02_T1_220900GMT.tif", 172.5, -42)
   expect_gt(s$az, 30); expect_lt(s$az, 90); expect_gt(s$elev, 40)
 })
+
+test_that("areas in degrees are measured in the site's projection, without s2 and lwgeom", {
+  old <- sf::sf_use_s2()
+  on.exit(suppressMessages(sf::sf_use_s2(old)))
+  suppressMessages(sf::sf_use_s2(FALSE))
+  square <- function(x0) sf::st_as_sfc(sf::st_bbox(c(xmin = x0, ymin = 7.66e6, xmax = x0 + 2e4, ymax = 7.68e6), crs = 32634))
+  x <- sf::st_sf(id = 1:2, geometry = c(square(5e5), square(5.5e5)))
+  expect_equal(area_m2(sf::st_transform(x, 4326), 32634), c(4e8, 4e8), tolerance = 1e-4)
+})

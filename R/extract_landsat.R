@@ -22,6 +22,12 @@
 #' not downloaded) are completed on a re-run: the missing parts are downloaded and mosaicked with
 #' them, and their old classifications are deleted so that they are classified again.
 #'
+#' Where the area lies in two WRS rows of a path, the rows of a pass are joined into one image. The first one, a
+#' Tier 1 row if there is one, sets the place and gives the name. The other one is laid on it by what the two show
+#' in their overlap, because a Tier 2 row can be displaced by kilometres, and fills only pixels without data.
+#' Whether the images are at their place on the ground is checked by [locate_landsat()], after
+#' [calc_static_predictors()].
+#'
 #' @param aoi An `sf` object or a list containing the area of interest.
 #' @param site_name A character string representing the name of the site.
 #' @param aoi_size A numeric value representing the size of the AOI in kilometers. Ignored if aoi is a POLYGON.
@@ -187,6 +193,7 @@ extract_landsat <- function(aoi,
   if(force){
     unlink(list.files(area_landsat_dir, pattern = "GMT.tif$", full.names = TRUE))
     unlink(file.path(area_landsat_dir, c("lss.csv", "lss_final.csv", "lss_rejected.csv")))
+    unlink(file.path(area_landsat_dir, "geolocation_rejected"), recursive = TRUE)
   }
   unlink(list.files(area_landsat_dir, pattern = "\\.part$", full.names = TRUE)) # leftovers of interrupted runs
 
@@ -308,18 +315,20 @@ extract_landsat <- function(aoi,
   }
 
   # --- 7. MOSAICKING (PARALLEL: one acquisition per job) ---
-  # The WRS rows of one acquisition are mosaicked straight from their files to a temporary file, which
-  # then replaces the first row's image (nothing is held in memory). Acquisitions are independent, so
-  # they are mosaicked in parallel; their coverages are then computed again.
+  # The WRS rows of one acquisition are joined into one image, which keeps the name of the first row: a
+  # Tier 1 row if there is one (see join_rows()). Acquisitions are independent, so they are joined in
+  # parallel; their coverages are then computed again.
   lss_d <- lss %>% group_by(date, satid, path) %>% count %>% filter(n > 1) %>% ungroup()
   if (nrow(lss_d) > 0) {
-    message("Mosaicking the WRS rows of ", nrow(lss_d), " acquisition(s)")
-    groups <- lapply(seq_len(nrow(lss_d)), function(ii)
-      (right_join(lss, lss_d %>% slice(ii), by = join_by(satid, path, date)))$file)
+    message("Joining the WRS rows of ", nrow(lss_d), " acquisition(s)")
+    groups <- lapply(seq_len(nrow(lss_d)), function(ii) {
+      f <- (right_join(lss, lss_d %>% slice(ii), by = join_by(satid, path, date)))$file
+      f[row_order(f, 1 - lccs$fill_proportion[match(f, lccs$file)])]
+    })
     mos <- future.apply::future_lapply(groups, mosaic_rows, image_dir = area_landsat_dir, future.seed = TRUE,
                                        future.packages = "terra", future.scheduling = 5)
     bad <- vapply(mos, function(x) !isTRUE(x), logical(1))
-    if (any(bad)) stop("mosaicking failed for ", paste(vapply(groups[bad], `[`, "", 1), collapse = ", "), ": ",
+    if (any(bad)) stop("joining the rows failed for ", paste(vapply(groups[bad], `[`, "", 1), collapse = ", "), ": ",
                        as.character(mos[[which(bad)[1]]]), call. = FALSE)
     gone <- unlist(lapply(groups, `[`, -1))
     lss <- lss %>% filter(!file %in% gone)
@@ -327,7 +336,7 @@ extract_landsat <- function(aoi,
     lc2 <- future.apply::future_lapply(redo, calc_coverages, image_dir = area_landsat_dir, future.seed = TRUE,
                                        future.packages = c("terra", "dplyr"), future.scheduling = 5) %>% bind_rows()
     lccs <- bind_rows(lccs %>% filter(!file %in% c(gone, redo)), lc2)
-    step_done("mosaicking")
+    step_done("joining")
   }
 
   lss <- full_join(lss %>% select(-ends_with("proportion")), lccs, by = "file")
@@ -451,16 +460,17 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     grid <- landsat_grid(it_obj, aoi, epsg)
     acq_items <- vapply(it_obj$features, feat_group, character(1))
     qa_url <- function(x) make_vsicurl_url(x$assets$qa_pixel$href)
-    # catalogue overlap of each row with the AOI: the row covering most is read first
+    # the order in which the rows of an acquisition are read (reading stops when the AOI is covered): Tier 1
+    # rows that cover at least 30 % of the AOI first, because their geolocation is reliable, then by the
+    # catalogue overlap with the AOI
     s2_old <- sf::sf_use_s2()
     prio <- tryCatch(suppressMessages(suppressWarnings({
       sf::sf_use_s2(FALSE)
-      fp <- sf::st_make_valid(items_as_sf(it_obj))
-      a <- sf::st_geometry(sf::st_transform(aoi, sf::st_crs(fp)))
-      vapply(seq_len(nrow(fp)), function(i) {
-        g <- sf::st_intersection(sf::st_geometry(fp)[i], a)
-        if (length(g)) sum(as.numeric(sf::st_area(g))) else 0
-      }, numeric(1))
+      fp <- sf::st_transform(sf::st_geometry(sf::st_make_valid(items_as_sf(it_obj))), epsg)
+      a <- sf::st_geometry(aoi); full <- sum(as.numeric(sf::st_area(a)))
+      ov <- vapply(seq_along(fp), function(i) sum(as.numeric(sf::st_area(sf::st_intersection(fp[i], a)))), numeric(1))
+      t1 <- vapply(it_obj$features, function(x) identical(x$properties$`landsat:collection_category`, "T1"), logical(1))
+      ov + ifelse(t1 & ov >= 0.3 * full, full, 0)
     })), error = function(e) NULL, finally = suppressMessages(sf::sf_use_s2(s2_old)))
     if (!is.null(prio) && length(prio) != length(it_obj$features)) prio <- NULL
     screen <- screen_acquisitions(it_obj$features, acq_items, qa_url, qa_class_landsat, grid$exte, grid$reso,
@@ -510,7 +520,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
     return(list(meta = NULL, log = NULL, rejected = rejected_screen, not_needed = not_needed))
   }
 
-  itst$area <- as.numeric(st_area(itst)) / (1000 * 1000)
+  itst$area <- area_m2(itst, epsg) / (1000 * 1000)
 
   # Duplicate handling
   tt <- itst %>%
@@ -531,7 +541,7 @@ extract_landsat_stac <- function(aoi, epsg, excl_groups, site_name, excl_scenes 
             # the same-date mosaicking step
             x <- x
           } else {
-            stint <- st_intersection(x) %>% st_make_valid() %>% slice(2) %>% st_area %>% as.numeric()
+            stint <- st_intersection(x) %>% st_make_valid() %>% slice(2) %>% area_m2(epsg)
             x <- x %>% filter(area > stint / (1000 * 1000) + 1)
           }
         }
@@ -766,8 +776,7 @@ process_feature <- function(ft, area_landsat_dir, aoi, exte, reso,
       r_final <- r_final[[c(names(r_final)[grepl("SR_", names(r_final))] %>% sort,
                             names(r_final)[grepl("ST_", names(r_final))] %>% sort,
                             names(r_final)[grepl("QA_", names(r_final))] %>% sort)]]
-      terra::writeRaster(r_final, tmp_file, filetype = "GTiff", datatype = "INT2U",
-                         overwrite = TRUE, NAflag = 0)
+      write_landsat_image(r_final, tmp_file)
 
       # read the written image back before it counts as downloaded
       chk <- terra::rast(tmp_file)
@@ -779,6 +788,7 @@ process_feature <- function(ft, area_landsat_dir, aoi, exte, reso,
     if (!inherits(e, "try-error")) return(out("SUCCESS", iii))
     err <- trimws(as.character(e))
     unlink(tmp_file)
+    if (grepl("extents do not overlap", err)) return(out("ERROR", iii, err))    # trying again does not help
     if (iii < max_retries) Sys.sleep(min(300, 5 * 2^(iii - 1)) * stats::runif(1, 0.75, 1.25))
   }
   out("ERROR", max_retries, err)
@@ -829,46 +839,6 @@ calc_coverages <- function(image, image_dir) {
     dplyr::tibble(file = image, fill_proportion = fill, cloud_proportion = cloud, clear_proportion = 1 - (fill + cloud))
   }, error = function(e) dplyr::tibble(file = image, fill_proportion = NA_real_, cloud_proportion = NA_real_,
                                        clear_proportion = NA_real_))
-}
-
-# Internal: mosaic the WRS rows (files) of one acquisition into the first file; the others are deleted.
-# TRUE, or the error message.
-mosaic_rows <- function(files, image_dir) {
-  out <- tryCatch({
-    out_file <- file.path(image_dir, files[1])
-    tmp_file <- paste0(out_file, ".part")
-    mosaic_landsat(file.path(image_dir, files), tmp_file)
-    if (!file.rename(tmp_file, out_file)) stop("could not replace ", out_file)
-    unlink(file.path(image_dir, files[-1]))
-    TRUE
-  }, error = function(e) conditionMessage(e))
-  out
-}
-
-# Internal: one image from the WRS rows (files on the same grid) of an acquisition. Reflectances and
-# temperatures are averaged where the rows overlap; the QA layers are bit fields, whose averages are
-# meaningless (the average of "clear", 21824, and of the fill value, 1, reads as snow and water), so they
-# are taken from the first row that has data in the pixel. The fill value 1 of QA_PIXEL is a valid number
-# for terra, so it is set to NA before the mosaicking and written back where no row has data.
-mosaic_landsat <- function(files, filename) {
-  rs <- lapply(files, terra::rast)
-  nm <- names(rs[[1]])
-  is_qa <- grepl("^qa_", nm, ignore.case = TRUE)
-  lyr <- vector("list", 0)
-  if (any(!is_qa)) {
-    lyr$refl <- terra::mosaic(terra::sprc(lapply(rs, function(r) r[[which(!is_qa)]])), fun = "mean")
-  }
-  for (i in which(is_qa)) {
-    px <- grepl("pixel", nm[i], ignore.case = TRUE)
-    q <- lapply(rs, function(r) if (px) terra::subst(r[[i]], 1, NA) else r[[i]])
-    m <- terra::mosaic(terra::sprc(q), fun = "first")
-    lyr[[nm[i]]] <- if (px) terra::subst(m, NA, 1) else m
-  }
-  out <- terra::rast(unname(lyr))
-  out <- out[[order(c(which(!is_qa), which(is_qa)))]]
-  names(out) <- nm
-  terra::writeRaster(out, filename, overwrite = TRUE, filetype = "GTiff", datatype = "INT2U", NAflag = 0)
-  invisible(filename)
 }
 
 # Internal: QA_PIXEL values that Landsat Collection 2 never holds: a flag that disagrees with its confidence

@@ -1,3 +1,45 @@
+# snowman 0.3.0 (2026-12-29)
+
+## One geolocation check for snowman, kinos and ruska
+
+* **`locate_landsat()` is new** and replaces the three separate checks of the packages. It recognises a scene by
+  the fine pattern of the near infrared (each pixel minus its 3 x 3 mean, divided by the local spread), compared with
+  the mean pattern of the 10 clearest Tier 1 Landsat 8-9 scenes of the half-month, at every shift up to 70 % of the area's
+  width. Snow, haze and thin cloud do not disturb it, so it places the scenes that kinos needs as well as those for ruska.
+  On the 16 619 scenes of 14 test areas it put about 130 more TM scenes at their right place than the old check, 100 of
+  them from 1984-1999, and used none at a wrong place (before: 92). It takes seconds to a few minutes per site.
+  - It checks all TM scenes and all Tier 2 scenes, also of Landsat 7-9, and the 40 clearest Tier 1 scenes of each later
+    sensor in the snow-free season, whose offsets of a few metres ruska needs (`geo_x`, `geo_y`; accurate to 0.5 m for
+    shifts made on real images).
+  - Displaced scenes are downloaded again in parallel. Without a connection they are moved in the file, and downloaded
+    by the next run.
+  - Offsets of 1-3 pixels are moved back in the file (kinos and ruska did this each for itself).
+  - Tier 2 TM scenes without terrain correction (nearly half of those in which it could be measured) are recognised and
+    corrected with the elevation model.
+  - Tier 2 TM and Landsat 7 scenes whose place cannot be found are moved to `imagery/geolocation_rejected/`, with a
+    list (`scenes.csv`), and can be taken back (`set_aside = FALSE`).
+* **Run it again at existing sites**, then `classify_landsat()`: all scenes are checked once more, also those that the
+  old check relocated or dropped. The arguments that tuned the old check (`sensors`, `z_min`, ...) are gone.
+* The scene table has the new columns `geo_x`, `geo_y`, `geo_terrain`, `geo_parts` and `geo_version`
+  (see `OUTPUTS.md`); `geo_support` is gone.
+
+## The WRS rows of a pass are joined, not averaged
+
+* Where a site lies in two rows of a path, the second row now fills only what the first one leaves empty, and is first
+  laid on it by what the two show in their overlap. A Tier 1 row comes first and sets the place. Before, the rows were
+  averaged where they overlap: a displaced Tier 2 row then showed the ground twice (20 scenes at Andoya and Furka).
+  `locate_landsat()` finds such images of existing sites and downloads them again.
+
+## Fixes
+
+* Version 0.2.1 no longer asked for the package lwgeom, but still needed it: on a computer without it,
+  `extract_landsat()` and `extract_sentinel2()` stopped when they measured the footprints of the scenes. Areas are now
+  measured in the site's UTM zone.
+* `extract_landsat(force = TRUE)` also deletes the scenes that were set aside.
+* `repair_landsat_qa()` downloads in parallel.
+* New Landsat images are written band by band, so that steps that need two bands do not read all ten, and are about
+  a third smaller. All steps read old and new images.
+
 # snowman 0.2.1 (2026-12-24)
 
 ## Landsat fixes that change results: repair or classify existing sites again
