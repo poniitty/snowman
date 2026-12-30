@@ -61,6 +61,7 @@ landsat_feature_stack <- function(file, image_dir, predictor_dir, vars = NULL, m
   r <- landsat_bands(terra::rast(file.path(image_dir, file)), satid, b1 = 0)
   # Mask pixels with QA value of 0
   r[r[["QA"]] == 0] <- NA
+  if (sensor == "LC08") r <- fill_dark_bands(r)
   if (sum(!is.na(terra::values(r[[1]]))) <= 100) return(NULL)
 
   # Map layers
@@ -166,6 +167,9 @@ landsat_feature_stack <- function(file, image_dir, predictor_dir, vars = NULL, m
 #' Adds the normalised differences between the pairs of bands and focal statistics, replaces NaN with 0 and missing
 #' focal statistics with 0, and makes `esalc` a factor with fixed levels. Used both for model training and in
 #' [classify_landsat()].
+#'
+#' @details In Landsat 8-9 images a visible or near infrared band can be 0 at very dark pixels (deep shade, dark water) that
+#' were seen: [landsat_feature_stack()] sets it to 1, the darkest value, where the shortwave infrared bands have data.
 #'
 #' @param d A data frame of the layers of [landsat_feature_stack()] (pixels or training points), with `esalc` as the
 #' codes of ESA WorldCover (10, 20, ..., 100).
@@ -331,6 +335,16 @@ landsat_bands <- function(r, satid, b1 = NA) {
   if (n == 8 + oli && !any(grepl("^ST_", names(r)))) r <- c(r[[seq_len(n - 2)]], const(NA), r[[(n - 1):n]])
   if (!oli) r <- c(const(b1), r)
   names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
+  r
+}
+
+# Internal: the darkest pixels of Landsat 8-9. The atmospheric correction can take so much off the visible and near infrared
+# bands of deep shade and dark water that the reflectance falls below -0.2, the lowest value of the scale; it is stored as
+# 0, which also means "no data". Where both shortwave infrared bands have data the pixel was seen, and such a band gets
+# the darkest value, 1. (Real gaps have no data in any band. In TM and ETM+ images this does not occur.)
+fill_dark_bands <- function(r) {
+  seen <- !is.na(r[["B6"]]) & !is.na(r[["B7"]])
+  for (b in paste0("B", 1:5)) r[[b]] <- terra::ifel(is.na(r[[b]]) & seen, 1, r[[b]])
   r
 }
 

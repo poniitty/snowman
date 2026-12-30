@@ -9,6 +9,10 @@ Put the latest models here with these exact names:
 | `latest_LC08.rds`  | Landsat 8-9 OLI               | `classify_landsat()`                      |
 | `latest_S2.rds`    | Sentinel-2 (S2A, S2B, S2C)    | `classify_sentinel2()`, `extract_sentinel2()`, `calc_predictors_s2()` |
 
+Optional: `latest_<sensor>_no_landcover.rds` (e.g. `latest_LC08_no_landcover.rds`, `latest_S2_no_landcover.rds`), a model
+fitted without `esalc` and `esaw`. It is used only at sites where ESA WorldCover has no data (Antarctica: `ESALC.tif` is 0
+everywhere) and the sensor's usual model needs land cover.
+
 Each file is a `snowman::s2_model()` object (LightGBM or random forest), saved with
 `saveRDS(model, file, compress = TRUE)` by the model-fitting scripts.
 

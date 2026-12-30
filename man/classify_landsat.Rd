@@ -23,7 +23,9 @@ classify_landsat(
 
 \item{model_dir}{Optional directory with your own \code{latest_TM05.rds}, \code{latest_LE07.rds} and/or
 \code{latest_LC08.rds} (e.g. downloaded with \code{\link[=download_model]{download_model()}} or trained yourself). NULL (default), or a
-model missing from the directory: the models included in snowman (\code{\link[=snowman_model_file]{snowman_model_file()}}).}
+model missing from the directory: the models included in snowman (\code{\link[=snowman_model_file]{snowman_model_file()}}).
+Where there is no land cover at all (ESA WorldCover leaves out Antarctica), a model that needs it is replaced by
+\verb{latest_<sensor>_no_landcover.rds}.}
 
 \item{workers}{Number of images classified in parallel; at most the cores available to the R
 session (\code{parallelly::availableCores()}) are used.}

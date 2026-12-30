@@ -20,3 +20,7 @@ Adds the normalised differences between the pairs of bands and focal statistics,
 focal statistics with 0, and makes \code{esalc} a factor with fixed levels. Used both for model training and in
 \code{\link[=classify_landsat]{classify_landsat()}}.
 }
+\details{
+In Landsat 8-9 images a visible or near infrared band can be 0 at very dark pixels (deep shade, dark water) that
+were seen: \code{\link[=landsat_feature_stack]{landsat_feature_stack()}} sets it to 1, the darkest value, where the shortwave infrared bands have data.
+}
