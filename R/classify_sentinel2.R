@@ -158,6 +158,21 @@ snowman_model_file <- function(name, model_dir = NULL, must_exist = TRUE) {
   f
 }
 
+# Internal: the model file for a site. Where there is no land cover at all (Antarctica: ESALC.tif is 0), a model that uses it
+# is replaced by the one fitted without it, latest_<name>_no_landcover.rds.
+site_model_file <- function(name, predictor_dir, model_dir = NULL, file = snowman_model_file(name, model_dir)) {
+  f <- file.path(predictor_dir, "ESALC.tif")
+  if (!file.exists(f) || terra::global(terra::rast(f), "max", na.rm = TRUE)[1, 1] %in% 1:255) return(file)
+  mod <- readRDS(file)
+  vars <- if (is.null(mod$vars)) mod$xvar.names else mod$vars
+  if (!any(c("esalc", "esaw") %in% vars)) return(file)
+  alt <- snowman_model_file(paste0(name, "_no_landcover"), if (is.null(model_dir)) dirname(file) else model_dir, must_exist = FALSE)
+  if (!nzchar(alt)) stop("This site has no land cover (ESALC.tif is 0 everywhere, as in Antarctica), and ", basename(file),
+                         " needs it. There is no model without land cover (latest_", name, "_no_landcover.rds).", call. = FALSE)
+  message("No land cover at this site: ", basename(alt), " is used")
+  alt
+}
+
 # Internal: does the scene carry the +1000 offset of processing baseline 04.00?
 s2_needs_offset <- function(file, baseline = NA) {
   b <- suppressWarnings(as.numeric(as.character(baseline)))
@@ -724,9 +739,9 @@ s2_pair_names <- function(nms) s2_pairs(nms)$name
 #' @export
 classify_sentinel2 <- function(image_df, site_name, base_sentinel2_dir, model_file = NULL, workers = 1,
                                force = FALSE, chunk_cells = 250000, memmax = 2, max_failed = 0.05) {
-  if (is.null(model_file)) model_file <- snowman_model_file("S2")
   image_dir <- file.path(base_sentinel2_dir, site_name, "imagery")
   predictor_dir <- file.path(base_sentinel2_dir, site_name, "predictors")
+  model_file <- if (is.null(model_file)) site_model_file("S2", predictor_dir) else site_model_file("S2", predictor_dir, file = model_file)
   class_dir <- file.path(base_sentinel2_dir, site_name, "classifications")
   if (!dir.exists(class_dir)) dir.create(class_dir, recursive = TRUE)
 

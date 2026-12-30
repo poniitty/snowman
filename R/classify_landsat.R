@@ -9,6 +9,8 @@
 #' @param model_dir Optional directory with your own `latest_TM05.rds`, `latest_LE07.rds` and/or
 #' `latest_LC08.rds` (e.g. downloaded with [download_model()] or trained yourself). NULL (default), or a
 #' model missing from the directory: the models included in snowman ([snowman_model_file()]).
+#' Where there is no land cover at all (ESA WorldCover leaves out Antarctica), a model that needs it is replaced by
+#' `latest_<sensor>_no_landcover.rds`.
 #' @param workers Number of images classified in parallel; at most the cores available to the R
 #' session (`parallelly::availableCores()`) are used.
 #' @param force Logical, if TRUE classification will be run also for images with previously classified.
@@ -72,11 +74,16 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
     dir.create(class_landsat_dir)
   }
   
+  # the model of a sensor; at a site without land cover the one fitted without it
+  model_file <- local({ known <- list(); function(s) {
+    if (is.null(known[[s]])) known[[s]] <<- site_model_file(s, predictor_dir, model_dir)
+    known[[s]]
+  } })
   tifs <- list.files(class_landsat_dir, pattern = ".tif$")
   
   if(!force){
     sensors <- intersect(c("TM05", "LE07", "LC08"), unique(landsat_sensor(unique(image_df$satid))))
-    warn_other_models(class_landsat_dir, vapply(sensors, snowman_model_file, "", model_dir = model_dir))
+    warn_other_models(class_landsat_dir, vapply(sensors, model_file, ""))
     image_df <- image_df %>% 
       dplyr::filter(!file %in% tifs)
   }
@@ -91,7 +98,7 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
   # Load the models the images need; each is checked against the predictors that are calculated here
   load_model <- function(sensor, satids) {
     if (!any(satids %in% image_df$satid)) return(NULL)
-    check_landsat_model(snowman_model_file(sensor, model_dir), sensor, quiet = TRUE)
+    check_landsat_model(model_file(sensor), sensor, quiet = TRUE)
   }
   mod5 <- load_model("TM05", c("LT04", "LT05"))
   mod7 <- load_model("LE07", "LE07")
@@ -100,7 +107,7 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
   used <- c(TM05 = !is.null(mod5), LE07 = !is.null(mod7), LC08 = !is.null(mod8))
   n_img <- c(TM05 = sum(image_df$satid %in% c("LT05", "LT04")), LE07 = sum(image_df$satid %in% "LE07"),
              LC08 = sum(image_df$satid %in% c("LC08", "LC09")))
-  record_classifier_models(class_landsat_dir, vapply(names(used)[used], snowman_model_file, "", model_dir = model_dir),
+  record_classifier_models(class_landsat_dir, vapply(names(used)[used], model_file, ""),
                            n_img[used], force)
   
   if(nrow(image_df) <= 10){

@@ -78,7 +78,12 @@ download_worldcover <- function(aoi, options, tmp_dir) {
       rstac::get_request()
   }, label = "The search in the catalogue esa-worldcover")
   hrefs <- unique(unlist(lapply(it_obj$features, function(ft) { u <- sort(rstac::assets_url(ft)); u[endsWith(u, "_Map.tif")] })))
-  if (!length(hrefs)) stop("No ESA WorldCover tiles found for the area", call. = FALSE)
+  if (!length(hrefs)) {
+    if (bb[4] > -59) stop("No ESA WorldCover tiles found for the area", call. = FALSE)
+    message("ESA WorldCover does not cover Antarctica: no land cover here (ESALC.tif and ESAW.tif are 0)")
+    e <- as.numeric(sf::st_bbox(aoi)); res <- as.numeric(options[match("-tr", options) + 1])
+    return(terra::rast(xmin = e[1], ymin = e[2], xmax = e[3], ymax = e[4], resolution = res, crs = sf::st_crs(aoi)$wkt, vals = 0))
+  }
   files <- tempfile(rep("esa_", length(hrefs)), tmp_dir, "_Map.tif")
   on.exit(unlink(files), add = TRUE)
   watch <- new_watch()

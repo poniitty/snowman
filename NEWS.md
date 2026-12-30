@@ -1,3 +1,13 @@
+# snowman 0.4.3 (2026-12-30)
+
+* **Very dark pixels of Landsat 8-9 get a class.** In deep shade and dark water the atmospheric correction can push the visible and
+  near infrared bands below the lowest value of the scale; they are stored as 0, which also means "no data", and `classify_landsat()`
+  left out these pixels (0.8 % of all pixels in 1402 images of 11 sites, up to 20 % of an image). Where both shortwave infrared bands have data,
+  such a band now counts as the darkest value, 1. Existing classifications get these pixels with `force = TRUE`.
+* **Sites without land cover.** ESA WorldCover leaves out Antarctica, and the predictors could not be made there. Now the land cover layers are 0,
+  and `classify_landsat()` and `classify_sentinel2()` use a model fitted without land cover, `latest_<sensor>_no_landcover.rds`
+  (e.g. `latest_LC08_no_landcover.rds`), or stop and say that it is missing. A model that does not use land cover is used everywhere.
+
 # snowman 0.4.2 (2026-12-30)
 
 ## Training data and classification use the same code

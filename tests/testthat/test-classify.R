@@ -201,3 +201,41 @@ test_that("the models that classified a site are recorded", {
   expect_silent(warn_other_models(tempfile(), c(LC08 = f1)))                          # no record
   expect_warning(record_classifier_models(file.path(d, "none", "x"), c(S2 = f1), 1), "could not be written")
 })
+
+test_that("very dark pixels of Landsat 8-9, whose bands are stored as 0, get a class; real gaps do not", {
+  skip_if_not_installed("lightgbm")
+  s <- fake_site(); f <- file.path(s$img, s$files[1])
+  r <- terra::rast(f); v <- terra::values(r); v[is.na(v)] <- 0
+  dark <- 850:860; gap <- 40:45
+  v[dark, c("SR_B1", "SR_B2", "SR_B4", "SR_B5")] <- 0
+  v[gap, grepl("^SR_", colnames(v))] <- 0
+  terra::values(r) <- v; terra::writeRaster(r, f, overwrite = TRUE, datatype = "INT2U", NAflag = 0)
+  st <- terra::values(landsat_feature_stack(s$files[1], s$img, file.path(s$base, s$site, "predictors")))
+  expect_true(all(st[dark, c("B1", "B2", "B4", "B5")] == 1)); expect_false(any(st[dark, c("B3", "B6", "B7")] == 1))
+  expect_true(all(is.na(st[gap, "QA"]))); expect_false(anyNA(st[dark, "QA"]))
+  suppressMessages(classify_landsat(s$table, s$site, s$base))
+  k <- terra::values(terra::rast(file.path(s$base, s$site, "classifications", s$files[1])))[, "class"]
+  expect_false(anyNA(k[dark])); expect_true(all(is.na(k[gap])))
+})
+
+test_that("a site without land cover gets the model fitted without it", {
+  skip_if_not_installed("lightgbm")
+  d <- tempfile("models_"); dir.create(d); p <- tempfile("pred_"); dir.create(p)
+  cover <- function(v) terra::writeRaster(terra::rast(nrows = 4, ncols = 4, vals = v), file.path(p, "ESALC.tif"), overwrite = TRUE, datatype = "INT1U")
+  set.seed(1); y <- rep(0:1, each = 300); x <- cbind(B6 = 9000 + 9000 * y + rnorm(600, 0, 500), esaw = runif(600))
+  save <- function(vars, name) saveRDS(tiny_model(x[, vars, drop = FALSE], y, info = list(sensor = "LC08")), file.path(d, name))
+  save(c("B6", "esaw"), "latest_LC08.rds")
+  cover(30); expect_equal(basename(site_model_file("LC08", p, d)), "latest_LC08.rds")
+  cover(0); expect_error(site_model_file("LC08", p, d), "latest_LC08_no_landcover.rds")
+  save("B6", "latest_LC08_no_landcover.rds")
+  expect_message(m <- site_model_file("LC08", p, d), "No land cover"); expect_equal(basename(m), "latest_LC08_no_landcover.rds")
+  expect_equal(suppressMessages(basename(site_model_file("LC08", p, file = file.path(d, "latest_LC08.rds")))), "latest_LC08_no_landcover.rds")
+  # and in classify_landsat()
+  s <- fake_site(); e <- file.path(s$base, s$site, "predictors", "ESALC.tif")
+  r <- terra::rast(e); terra::values(r) <- 0; unlink(e); terra::writeRaster(r, e)
+  suppressMessages(classify_landsat(s$table[1, ], s$site, s$base, model_dir = d))
+  rec <- utils::read.csv(file.path(s$base, s$site, "classifications", "classifier_models.csv"))
+  expect_equal(rec$model_md5, unname(tools::md5sum(file.path(d, "latest_LC08_no_landcover.rds"))))
+  # a model that does not use land cover is used everywhere
+  save("B6", "latest_LC08.rds"); expect_equal(basename(site_model_file("LC08", p, d)), "latest_LC08.rds")
+})

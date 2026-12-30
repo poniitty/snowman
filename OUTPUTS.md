@@ -137,7 +137,7 @@ Inputs of the classifiers, also used by kinos and ruska. All on the site grid.
 |---|---|---|
 | `COPDEM.tif` | elevation, Copernicus GLO-30 DEM (`ALOSDEM.tif` in sites made by older versions) | m |
 | `slope.tif` | slope x 100, set to 0 where more than 20 % of the pixel is water | degrees x 100 (`INT2U`) |
-| `ESALC.tif` | ESA WorldCover 2021 land cover, the most common 10 m class in the pixel: 10 trees, 20 shrubland, 30 grassland, 40 cropland, 50 built-up, 60 bare/sparse vegetation, 70 snow and ice, 80 water, 90 wetland, 95 mangroves, 100 moss and lichen | class code |
+| `ESALC.tif` | ESA WorldCover 2021 land cover, the most common 10 m class in the pixel: 10 trees, 20 shrubland, 30 grassland, 40 cropland, 50 built-up, 60 bare/sparse vegetation, 70 snow and ice, 80 water, 90 wetland, 95 mangroves, 100 moss and lichen; 0 no data (everywhere in Antarctica) | class code |
 | `ESAW.tif` | share of the pixel that is water in WorldCover | 0-1 |
 | `medianlandsat_<month>.tif` | (Landsat) median cloud-free reflectance of the month over up to 50 clearest images, layers `B1` ... `B7` in OLI order (B2 blue, B3 green, B4 red, B5 NIR, B6 SWIR1, B7 SWIR2; TM/ETM+ bands are aligned to these, B1 is empty for them). Gaps filled by a 5x5 mean | DN, as the images |
 | `medianindices.tif` | (Landsat) indices of the median images: `ndvi`, `ndsi` (green - SWIR1)/(green + SWIR1), `kbri` (SWIR1 - NIR)/(20 x sqrt(SWIR1 + NIR)), `swm` (blue + green)/(NIR + SWIR1), `bitm` (RMS of blue, green, red) | |
