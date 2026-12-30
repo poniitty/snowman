@@ -23,4 +23,6 @@ later, 1000 is subtracted from the reflectance values (minimum 1), so that all s
 scale of the earlier baselines (reflectance x 10000). The baseline is taken from \code{baseline} (the
 \code{PROCESSING_BASELINE} column of the scene table) when known, otherwise from the acquisition date
 (baseline 04.00 was introduced on 25 January 2022), as recommended by the Planetary Computer.
+In scenes of earlier baselines a very dark pixel (deep shade, dark water) can be 0 in a visible or near infrared band
+although it was seen; such a band gets the darkest value, 1.
 }
