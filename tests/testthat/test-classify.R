@@ -46,28 +46,137 @@ test_that("the bands get the OLI names, also when the temperature layer is missi
 })
 
 test_that("the median bands are paired with the image bands as in the training data of the model", {
-  own <- paste0("B", 1:7); shifted <- c("B2", "B3", "B4", "B5", "B6", "B7", "B10")
   bundled <- function(s) readRDS(snowman_model_file(s))
-  expect_equal(median_pairs("LC08", bundled("LC08")), own)
-  # the TM and ETM+ models of November 2026 were trained one band off: these two lines go when they are replaced
-  expect_equal(median_pairs("LT05", bundled("TM05")), shifted)
-  expect_equal(median_pairs("LE07", bundled("LE07")), shifted)
+  expect_equal(model_median_pairs(bundled("LC08"), "LC08"), "own")
+  # the TM and ETM+ models of November 2026 were trained one band off; models that replace them say how they pair the bands
+  for (s in c("TM05", "LE07")) {
+    m <- bundled(s)
+    expect_equal(model_median_pairs(m, s), if (is.null(m$info$median_pairs)) "shifted" else m$info$median_pairs)
+  }
   # a LightGBM model shows it itself: mr_diff_B7 is the median minus the image, or minus the temperature
   set.seed(1)
   y <- rep(0:1, each = 300); d <- cbind(mr_diff_B1 = rnorm(600), mr_diff_B7 = rnorm(600, 5000 * y, 2000))
-  model <- function(x) {
-    b <- lightgbm::lgb.train(list(objective = "multiclass", num_class = 2, num_threads = 1, verbose = -1),
-                             lightgbm::lgb.Dataset(x, label = y), nrounds = 5)
-    s2_model(b, vars = colnames(x), classes = c("1", "3"))
-  }
-  expect_equal(median_pairs("LT05", model(d)), own)
+  own <- tiny_model(d, y)
+  expect_equal(model_median_pairs(own, "TM05"), "own")
   d[, "mr_diff_B7"] <- d[, "mr_diff_B7"] - 30000
-  expect_equal(median_pairs("LE07", model(d)), shifted)
+  shifted <- tiny_model(d, y)
+  expect_equal(model_median_pairs(shifted, "LE07"), "shifted")
   # forests, and models without mr_diff_B7: by mr_diff_B1
   forest <- function(...) list(type = "rfsrc", vars = c(...))
-  expect_equal(median_pairs("LE07", forest("B2", "mr_diff_B1", "mr_diff_B7")), shifted)
-  expect_equal(median_pairs("LE07", forest("B2", "mr_diff_B7")), own)
-  expect_equal(median_pairs("LT05", model(cbind(B2 = y + d[, 1], mr_diff_B5 = d[, 2]))), own)
+  expect_equal(model_median_pairs(forest("B2", "mr_diff_B1", "mr_diff_B7"), "LE07"), "shifted")
+  expect_equal(model_median_pairs(forest("B2", "mr_diff_B7"), "LE07"), "own")
+  expect_equal(model_median_pairs(tiny_model(cbind(B2 = y + d[, 1], mr_diff_B5 = d[, 2]), y), "TM05"), "own")
+  # a note in the model counts first
+  own$info <- list(median_pairs = "shifted")
+  expect_equal(model_median_pairs(own, "TM05"), "shifted")
+})
+
+test_that("the predictors are the differences, shares and pairs that they should be", {
+  s <- fake_site(); pred <- file.path(s$base, s$site, "predictors")
+  med <- terra::values(terra::rast(file.path(pred, "medianlandsat_5.tif")))
+  for (f in s$files) {
+    oli <- startsWith(f, "LC08"); sensor <- landsat_sensor(substr(f, 1, 4)); vars <- landsat_predictor_names(sensor)
+    r <- terra::values(terra::rast(file.path(s$img, f)))
+    own <- if (oli) paste0("SR_B", 1:7) else c(NA, paste0("SR_B", c(1:5, 7)))         # the image band of each OLI band
+    d <- landsat_prep_predictors(as.data.frame(landsat_feature_stack(f, s$img, pred), na.rm = FALSE))
+    expect_true(all(vars %in% names(d)))
+    for (k in if (oli) 1:7 else 2:7) {
+      expect_equal(d[[paste0("B", k)]], r[, own[k]], ignore_attr = TRUE)
+      expect_equal(d[[paste0("mr_diff_B", k)]], med[, k] - r[, own[k]], ignore_attr = TRUE)
+    }
+    expect_equal(d$B5_B7, (d$B5 - d$B7) / (d$B5 + d$B7))
+    expect_equal(d$B5_min5_B7_min5, (d$B5_min5 - d$B7_min5) / (d$B5_min5 + d$B7_min5))
+    expect_equal(d$slope, rep(2.86, 900)); expect_equal(unique(as.character(d$esalc)), "30")
+    expect_equal(range(d$snow_probs5), c(0, 1)); expect_equal(max(d$cloud_probs25), 0)
+    expect_false(any(c("B10", "RADSAT") %in% names(d)))
+    if (!oli) expect_false(any(c("B1", "mr_diff_B1") %in% names(d)))
+    # only what is asked for
+    few <- landsat_feature_stack(f, s$img, pred, vars = c("mr_diff_B6", "B5_min5_B7_min5"))
+    expect_setequal(names(few), c("QA", paste0("B", if (oli) 1:7 else 2:7), "mr_diff_B6", "B5_min5", "B7_min5"))
+  }
+  # the pairs of the models until December 2026: the next image band, the temperature at the end
+  f <- s$files[2]; r <- terra::values(terra::rast(file.path(s$img, f)))
+  d <- terra::values(landsat_feature_stack(f, s$img, pred, vars = c("mr_diff_B1", "mr_diff_B7"), median_pairs = "shifted"))
+  expect_equal(d[, "mr_diff_B1"], med[, 1] - r[, "SR_B1"], ignore_attr = TRUE)
+  ok <- !is.na(r[, "ST_B6"])
+  expect_equal(d[ok, "mr_diff_B7"], med[ok, 7] - r[ok, "ST_B6"], ignore_attr = TRUE)
+  expect_false(anyNA(d[, "mr_diff_B7"]))
+})
+
+test_that("a model trained on the predictors gives the same probabilities in the classification", {
+  s <- fake_site(); pred <- file.path(s$base, s$site, "predictors"); models <- tempfile("models_"); dir.create(models)
+  snow <- rep(1:30, each = 30) <= 15
+  want <- list()
+  for (f in s$files) {
+    sensor <- landsat_sensor(substr(f, 1, 4))
+    d <- landsat_prep_predictors(as.data.frame(landsat_feature_stack(f, s$img, pred), na.rm = FALSE))
+    set.seed(3)
+    y <- as.integer(ifelse(stats::runif(900) < 0.2, !snow, snow)) * 2L                  # 0 land, 2 snow, with wrong labels
+    y[sample(900, 60)] <- 1L
+    m <- tiny_model(s2_model_matrix(d, landsat_predictor_names(sensor)), y, classes = c("1", "2", "3"),
+                    info = list(sensor = sensor, median_pairs = "own"))
+    saveRDS(m, file.path(models, paste0("latest_", sensor, ".rds")))
+    expect_message(check_landsat_model(file.path(models, paste0("latest_", sensor, ".rds"))), "fits snowman")
+    want[[f]] <- s2_predict_probs(m, d) * 100
+  }
+  suppressMessages(classify_landsat(s$table, s$site, s$base, model_dir = models))
+  for (f in s$files) {
+    v <- terra::values(terra::rast(file.path(s$base, s$site, "classifications", f)))
+    expect_equal(v[, c("land", "water", "snow")], round(want[[f]]), ignore_attr = TRUE)
+    expect_equal(v[, "class"], max.col(want[[f]], ties.method = "first"), ignore_attr = TRUE)
+    expect_gt(length(unique(v[, "snow"])), 5)
+  }
+})
+
+test_that("models that do not fit the predictors are refused, with the reason", {
+  for (s in c("TM05", "LE07", "LC08")) expect_message(check_landsat_model(snowman_model_file(s)), "fits snowman")
+  tm <- readRDS(snowman_model_file("TM05")); lc <- readRDS(snowman_model_file("LC08"))
+  expect_silent(check_landsat_model(lc, quiet = TRUE))
+  expect_error(check_landsat_model(tm, "LE07"), "trained for TM05, not for LE07")
+  x <- lc; x$vars <- rev(x$vars)
+  expect_error(check_landsat_model(x), "another order")
+  x <- lc; x$vars[2] <- "elevation"
+  expect_error(check_landsat_model(x), "does not calculate for LC08: elevation")
+  x <- lc; x$classes <- c("land", "water", "snow", "cloud")
+  expect_error(check_landsat_model(x), "its classes are land")
+  x <- lc; x$info$sensor <- NULL
+  expect_error(check_landsat_model(x), "Give the sensor")
+  # values in other units, a wrong note on the median bands
+  set.seed(2); y <- rep(0:1, each = 300)
+  expect_silent(check_landsat_model(tiny_model(cbind(slope = 40 * y + runif(600)), y), "LC08", quiet = TRUE))
+  expect_error(check_landsat_model(tiny_model(cbind(slope = 4000 * y + runif(600)), y), "LC08"), "snowman gives degrees")
+  expect_error(check_landsat_model(tiny_model(cbind(B5 = 0.5 * y + runif(600) / 10), y), "LC08"), "digital numbers")
+  m <- tiny_model(cbind(mr_diff_B7 = rnorm(600, 5000 * y - 30000, 2000)), y, info = list(median_pairs = "own"))
+  expect_error(check_landsat_model(m, "TM05"), "paired as \"shifted\", not as \"own\"")
+  # classify_landsat() stops before it classifies anything
+  s <- fake_site(); d <- tempfile("models_"); dir.create(d); saveRDS(tm, file.path(d, "latest_LC08.rds"))
+  expect_error(suppressMessages(classify_landsat(s$table, s$site, s$base, model_dir = d)), "trained for TM05, not for LC08")
+  expect_length(list.files(file.path(s$base, s$site, "classifications"), "tif$"), 0)
+})
+
+test_that("a forest gets the land cover as it was trained with, as classes or as numbers", {
+  skip_if_not_installed("randomForestSRC")
+  set.seed(1); n <- 400
+  d <- data.frame(B2 = rnorm(n), esalc = sample(c(10, 30, 60, 80), n, TRUE))
+  y <- factor(ifelse(d$B2 + 2 * (d$esalc %in% c(30, 80)) + rnorm(n, 0, 0.2) > 1, 3, 1))
+  p <- landsat_prep_predictors(d)
+  expect_s3_class(p$esalc, "factor")
+  for (x in list(d, p)) {
+    m <- randomForestSRC::rfsrc(y ~ ., data = cbind(y = y, x), ntree = 40)
+    pr <- s2_predict_probs(m, p)
+    expect_gt(mean(colnames(pr)[max.col(pr)] == y), 0.95)
+  }
+})
+
+test_that("a few images that fail give a warning, many stop the function", {
+  res <- function(bad, n) lapply(seq_len(n), function(k) list(file = paste0("image", k), ok = k > bad, msg = if (k > bad) NA_character_ else "damaged"))
+  expect_warning(x <- suppressMessages(summarise_classifications(res(2, 40))), "2 image\\(s\\) could not be classified")
+  expect_length(x, 38)
+  expect_error(suppressMessages(summarise_classifications(res(6, 40))), "6 of 40 images .*reason: damaged")
+  expect_error(suppressMessages(summarise_classifications(res(2, 2))), "2 of 2 images")
+  expect_warning(suppressMessages(summarise_classifications(res(20, 40), max_failed = 1)), "20 image")
+  empty <- list(list(file = "a", ok = FALSE, msg = NA_character_))                      # hardly any data in the image: no failure
+  expect_silent(suppressMessages(summarise_classifications(empty)))
 })
 
 test_that("the models that classified a site are recorded", {
@@ -83,5 +192,12 @@ test_that("the models that classified a site are recorded", {
   expect_equal(r$model_md5[1], unname(tools::md5sum(f1)))
   expect_equal(r$redone, c(FALSE, FALSE, TRUE))
   expect_silent(record_classifier_models(d, character(0), integer(0)))               # nothing to record
+  # images classified with another model than the one in use now
+  expect_silent(warn_other_models(d, c(TM05 = f1, LC08 = f2)))
+  expect_warning(warn_other_models(d, c(TM05 = f2, LC08 = f2)), "3 of TM05")
+  expect_warning(warn_other_models(d, c(LC08 = f1)), "2 of LC08")                     # (the 7 before were classified again)
+  record_classifier_models(d, c(LC08 = f1), 9, force = TRUE)
+  expect_silent(warn_other_models(d, c(LC08 = f1)))
+  expect_silent(warn_other_models(tempfile(), c(LC08 = f1)))                          # no record
   expect_warning(record_classifier_models(file.path(d, "none", "x"), c(S2 = f1), 1), "could not be written")
 })

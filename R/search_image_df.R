@@ -55,7 +55,7 @@
 #' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 #' }
 #' @export
-#' @import dplyr sf terra lubridate stringr parallel tibble readr
+#' @import sf terra stringr parallel tibble readr
 search_image_df <- function(site_name, base_landsat_dir, workers = 1){
   
   area_landsat_dir <- paste0(base_landsat_dir,"/",site_name, "/imagery")

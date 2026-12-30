@@ -154,7 +154,7 @@ static_predictors_ready <- function(predictor_dir) {
 #' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 #' }
 #' @export
-#' @import rstac dplyr sf terra lubridate stringr parallel tibble readr
+#' @import rstac sf terra stringr parallel tibble readr
 calc_predictors <- function(image_df, site_name, base_landsat_dir, data_source = "rstac") {
   tmp_before <- terra::tmpFiles(current = TRUE, orphan = FALSE, old = FALSE, remove = FALSE)
   check_single_sensor(file.path(base_landsat_dir, site_name), "landsat")

@@ -93,7 +93,7 @@
 #' of `lss_final.csv`), or NULL if there are none. Scenes that could not be downloaded in this run
 #' are in `attr(result, "failed")`, with the reason (`status`, `message`).
 #' @export
-#' @import rstac dplyr sf terra lubridate stringr parallel tibble readr future future.apply
+#' @import rstac sf terra stringr parallel tibble readr future future.apply
 extract_landsat <- function(aoi,
                             site_name,
                             aoi_size = 2,

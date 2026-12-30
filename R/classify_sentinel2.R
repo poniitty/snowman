@@ -683,31 +683,13 @@ s2_hillshade <- function(file, predictor_dir, tmpl, esaw) {
 #' @param vars Optional names of the model predictors: only the band pairs among them are added.
 #' @return The data frame with the added columns.
 #' @export
-s2_prep_predictors <- function(d, vars = NULL) {
-  d <- as.data.frame(d)
-  pr <- s2_pairs(names(d))
-  if (!is.null(vars)) pr <- pr[pr$name %in% vars, , drop = FALSE]
-  for (k in seq_len(nrow(pr))) {
-    a <- d[[pr$a[k]]]
-    b <- d[[pr$b[k]]]
-    d[[pr$name[k]]] <- (a - b) / (a + b)
-  }
-  num <- vapply(d, is.numeric, logical(1))
-  d[num] <- lapply(d[num], function(x) { x[is.nan(x)] <- 0; x })
-  fz <- grepl("_tpi$|_std5", names(d)) & num
-  d[fz] <- lapply(d[fz], function(x) { x[is.na(x)] <- 0; x })
-  if ("esalc" %in% names(d)) d$esalc <- factor(d$esalc, levels = s2_esa_levels)
-  d
-}
+s2_prep_predictors <- function(d, vars = NULL) prep_predictors(d, s2_pairs, vars)
 
 # Internal: band pairs of the normalised differences (the Landsat classifier uses all bands and the
 # focal min/max/sd of B5 and B7, not of B2)
 s2_pairs <- function(nms) {
   layers <- c(s2_refl, paste0(rep(c("B08", "B12"), each = 3), c("_min5", "_max5", "_std5")))
-  layers <- layers[layers %in% nms]
-  if (length(layers) < 2) return(data.frame(a = character(0), b = character(0), name = character(0)))
-  cb <- utils::combn(layers, 2)
-  data.frame(a = cb[1, ], b = cb[2, ], name = paste(cb[1, ], cb[2, ], sep = "_"), stringsAsFactors = FALSE)
+  name_pairs(layers[layers %in% nms])
 }
 s2_pair_names <- function(nms) s2_pairs(nms)$name
 
@@ -736,10 +718,12 @@ s2_pair_names <- function(nms) s2_pairs(nms)$name
 #' @param chunk_cells Number of pixels predicted at a time (limits the memory use; default 250000).
 #' @param memmax Maximum memory (GB) terra may use per worker before it works through temporary files
 #' (default 2; see [calc_predictors_s2()]). Plan roughly `workers * (memmax + 2)` GB of memory.
+#' @param max_failed Share of images that may fail before the function stops with an error, see
+#' [classify_landsat()].
 #' @return The file names of the classified images.
 #' @export
 classify_sentinel2 <- function(image_df, site_name, base_sentinel2_dir, model_file = NULL, workers = 1,
-                               force = FALSE, chunk_cells = 250000, memmax = 2) {
+                               force = FALSE, chunk_cells = 250000, memmax = 2, max_failed = 0.05) {
   if (is.null(model_file)) model_file <- snowman_model_file("S2")
   image_dir <- file.path(base_sentinel2_dir, site_name, "imagery")
   predictor_dir <- file.path(base_sentinel2_dir, site_name, "predictors")
@@ -747,7 +731,10 @@ classify_sentinel2 <- function(image_df, site_name, base_sentinel2_dir, model_fi
   if (!dir.exists(class_dir)) dir.create(class_dir, recursive = TRUE)
 
   image_df <- image_df %>% dplyr::filter(file %in% list.files(image_dir, pattern = "GMT.tif$"))
-  if (!force) image_df <- image_df %>% dplyr::filter(!file %in% list.files(class_dir, pattern = ".tif$"))
+  if (!force) {
+    warn_other_models(class_dir, c(S2 = model_file))
+    image_df <- image_df %>% dplyr::filter(!file %in% list.files(class_dir, pattern = ".tif$"))
+  }
   if (nrow(image_df) == 0) {
     message("All imagery classified previously!")
     return(NULL)
@@ -784,7 +771,7 @@ classify_sentinel2 <- function(image_df, site_name, base_sentinel2_dir, model_fi
     todo <- image_df$file
     lss <- list()
     repeat {
-      start_parallel_plan(workers)
+      start_worker_plan(workers)
       res <- tryCatch(
         future.apply::future_lapply(todo, run_one, paral = TRUE,
                                     future.packages = c("dplyr", "sf", "terra", "lubridate", model_packages(mod)),
@@ -804,7 +791,7 @@ classify_sentinel2 <- function(image_df, site_name, base_sentinel2_dir, model_fi
       workers <- workers %/% 2
     }
   }
-  summarise_classifications(lss)
+  summarise_classifications(lss, max_failed)
 }
 
 # Internal: the number of workers that fit in the memory of the job (gb_per_worker each, 2 GB for the
@@ -986,8 +973,12 @@ s2_predict_probs <- function(model, d) {
   if (model$type == "rfsrc") {
     if (!requireNamespace("randomForestSRC", quietly = TRUE))
       stop("This model is a random forest: install the package randomForestSRC to use it", call. = FALSE)
-    p <- predict(model$model, as.data.frame(d)[, model$vars, drop = FALSE], importance = "none",
-                 na.action = "na.omit")
+    d <- as.data.frame(d)[, model$vars, drop = FALSE]
+    # (a forest trained with the land cover codes as numbers needs numbers)
+    if ("esalc" %in% model$vars && !"esalc" %in% model$model$forest$xvar.factor$factor) {
+      d$esalc <- as.numeric(as.character(d$esalc))
+    }
+    p <- predict(model$model, d, importance = "none", na.action = "na.omit")
     pr <- as.matrix(p$predicted)
     colnames(pr) <- levels(p$class)
   } else {
@@ -1056,17 +1047,5 @@ release_core_binding <- function() {
   if (!identical(Sys.info()[["sysname"]], "Linux")) return(invisible(NULL))
   n <- parallel::detectCores(logical = TRUE)
   if (!is.na(n)) try(parallel::mcaffinity(seq_len(n)), silent = TRUE)
-  invisible(NULL)
-}
-
-# Internal: a new plan with `workers` workers (multisession in RStudio and on Windows, multicore
-# elsewhere)
-start_parallel_plan <- function(workers) {
-  is_rstudio_env <- !parallelly::supportsMulticore() && Sys.info()["sysname"] %in% c("Linux", "Darwin")
-  if (Sys.info()["sysname"] == "Windows" || is_rstudio_env) {
-    future::plan(future::multisession, workers = workers)
-  } else {
-    future::plan(future::multicore, workers = workers)
-  }
   invisible(NULL)
 }

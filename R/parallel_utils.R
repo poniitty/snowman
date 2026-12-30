@@ -21,14 +21,12 @@ cpu_workers <- function(workers, what = "processing") {
   workers
 }
 
-# Internal: makes the active plan have `workers` workers (sequential for 1; multisession in RStudio
-# and on Windows, multicore elsewhere) and returns a function restoring the previous plan. Nothing
-# changes if the active plan already has that many workers. `network`: for downloads, which need separate processes
-# (see start_download_plan()).
-use_workers <- function(workers, network = FALSE) {
+# Internal: makes the active plan have `workers` workers (separate R processes, see start_worker_plan(); sequential
+# for 1) and returns a function restoring the previous plan. Nothing changes if the active plan already has that many.
+use_workers <- function(workers) {
   old <- future::plan()
-  if (future::nbrOfWorkers() == workers && !(network && workers > 1 && inherits(old, "multicore"))) return(function() invisible(NULL))
-  if (workers <= 1) future::plan(future::sequential) else if (network) start_download_plan(workers) else start_parallel_plan(workers)
+  if (future::nbrOfWorkers() == workers && !(workers > 1 && inherits(old, "multicore"))) return(function() invisible(NULL))
+  start_worker_plan(workers)
   function() future::plan(old)
 }
 

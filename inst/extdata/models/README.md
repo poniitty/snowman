@@ -12,11 +12,20 @@ Put the latest models here with these exact names:
 Each file is a `snowman::s2_model()` object (LightGBM or random forest), saved with
 `saveRDS(model, file, compress = TRUE)` by the model-fitting scripts.
 
+**A new Landsat model** has to be trained on the predictors that `classify_landsat()` calculates:
+
+- `landsat_feature_stack()` gives them for an image (extract it at the training points), and
+  `landsat_prep_predictors()` adds the band pairs and treats missing values and land cover. `classify_landsat()`
+  uses the same two functions.
+- `check_landsat_model("latest_TM05.rds")` tells whether a model file fits, or what does not. `classify_landsat()`
+  does the same check before it uses a model.
+- After a change of model, classify all images of the sensor again (`force = TRUE`).
+
 **TM and ETM+ models of November 2026:** the differences from the monthly median image (`mr_diff_*`) are
-paired one band off in their training data (`mr_diff_B7` = median B7 minus the surface temperature). In new
-training data, pair each band with its own median, and leave out `mr_diff_B1` (these sensors have no
-coastal band) and the temperature. `classify_landsat()` sees from the split points of `mr_diff_B7` which
-pairs a model needs, so new models only have to be put here.
+paired one band off in their training data (`mr_diff_B7` = median B7 minus the surface temperature).
+`classify_landsat()` recognises these models and gives them the same pairs. New models compare each band with its own
+median, say so in `info$median_pairs = "own"`, and have no `mr_diff_B1` (these sensors have no coastal band) and no
+temperature.
 
 When the package is installed, this folder becomes `<library>/snowman/extdata/models/`, and the
 functions find the models with `snowman_model_file("LC08")` etc. A `model_dir` (classify_landsat) or

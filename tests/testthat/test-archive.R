@@ -229,6 +229,11 @@ test_that("downloads use separate processes, also where the user's plan forks", 
   expect_s3_class(future::plan(), "multisession"); expect_s3_class(back, "multicore")
   future::plan(future::multisession, workers = 2)
   expect_message(expect_null(set_download_workers(4)), "Reusing existing parallel plan with 2")
+  # the same for the other steps: forked workers wait for ever for the threads of LightGBM once the main process has used it
+  future::plan(future::multicore, workers = 2)
+  back <- use_workers(2)
+  expect_s3_class(future::plan(), "multisession")
+  back(); expect_s3_class(future::plan(), "multicore")
   future::plan(future::sequential)
 })
 

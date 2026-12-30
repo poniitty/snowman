@@ -342,9 +342,10 @@ check_vrt <- function(vrt, urls) {
 # A pool of workers
 # --------------------------------------------------------------------------
 
-# Internal: a plan with `workers` separate R processes for downloads. Forked processes (future's "multicore") must not be used
-# for them: they share the open connections of the main process to the server, and wait for each other's answers for ever.
-start_download_plan <- function(workers) {
+# Internal: a plan with `workers` separate R processes. Forked processes (future's "multicore") must not be used: in downloads
+# they share the open connections of the main process to the server and wait for each other's answers for ever, and in the
+# classification they wait for ever for the threads of LightGBM when the main process has used it before.
+start_worker_plan <- function(workers) {
   # downloads wait for the network, so more workers than cores are fine: parallelly warns about them, and refuses three times as many
   old <- options(parallelly.maxWorkers.localhost = c(Inf, Inf))
   on.exit(options(old))
@@ -360,7 +361,7 @@ set_download_workers <- function(workers) {
     message("Reusing existing parallel plan with ", now, " workers.")
     return(NULL)
   }
-  ok <- tryCatch({ start_download_plan(workers); TRUE }, error = function(e) {
+  ok <- tryCatch({ start_worker_plan(workers); TRUE }, error = function(e) {
     message("Parallel workers could not be started (", conditionMessage(e), "): the downloads run one after another.")
     future::plan(future::sequential)
     FALSE
@@ -418,7 +419,7 @@ run_pool <- function(ids, launch, done, hold = function() FALSE, resume = functi
 restart_workers <- function(n) {
   ok <- tryCatch({
     future::plan(future::sequential)                                   # stops the old workers
-    start_download_plan(n)
+    start_worker_plan(n)
     future::nbrOfWorkers() >= n
   }, error = function(e) { message("  the workers could not be started again: ", conditionMessage(e)); FALSE })
   if (!ok) { future::plan(future::sequential); n <- 1L }

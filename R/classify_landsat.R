@@ -12,6 +12,9 @@
 #' @param workers Number of images classified in parallel; at most the cores available to the R
 #' session (`parallelly::availableCores()`) are used.
 #' @param force Logical, if TRUE classification will be run also for images with previously classified.
+#' @param max_failed A few images that cannot be classified (e.g. damaged files) only give a warning. When more
+#' than this share of the images fail (default 5 %, and more than 5 images), or all of them, the function stops with
+#' an error, after the others have been classified. 1: never.
 #' @return Invisibly, the file names of the classified images (a count is printed as a message).
 #' @examples
 #' \dontrun{
@@ -57,8 +60,9 @@
 #' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 #' }
 #' @export
-#' @import rstac dplyr sf terra lubridate stringr parallel tibble
-classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = NULL, workers = 1, force = FALSE) {
+#' @import rstac sf terra stringr parallel tibble
+classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = NULL, workers = 1, force = FALSE,
+                             max_failed = 0.05) {
   # Define directories for predictors and classifications
   predictor_dir <- paste0(base_landsat_dir, "/", site_name, "/predictors")
   class_landsat_dir <- paste0(base_landsat_dir, "/", site_name, "/classifications")
@@ -71,6 +75,8 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
   tifs <- list.files(class_landsat_dir, pattern = ".tif$")
   
   if(!force){
+    sensors <- intersect(c("TM05", "LE07", "LC08"), unique(landsat_sensor(unique(image_df$satid))))
+    warn_other_models(class_landsat_dir, vapply(sensors, snowman_model_file, "", model_dir = model_dir))
     image_df <- image_df %>% 
       dplyr::filter(!file %in% tifs)
   }
@@ -82,22 +88,14 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
   }
   
   
-  # Load pretrained models
-  if(any(c("LT05","LT04") %in% unique(image_df$satid))){
-    mod5 <- s2_model_check(readRDS(snowman_model_file("TM05", model_dir)))
-  } else {
-    mod5 <- NULL
+  # Load the models the images need; each is checked against the predictors that are calculated here
+  load_model <- function(sensor, satids) {
+    if (!any(satids %in% image_df$satid)) return(NULL)
+    check_landsat_model(snowman_model_file(sensor, model_dir), sensor, quiet = TRUE)
   }
-  if(any(c("LE07") %in% unique(image_df$satid))){
-    mod7 <- s2_model_check(readRDS(snowman_model_file("LE07", model_dir)))
-  } else {
-    mod7 <- NULL
-  }
-  if(any(c("LC08","LC09") %in% unique(image_df$satid))){
-    mod8 <- s2_model_check(readRDS(snowman_model_file("LC08", model_dir)))
-  } else {
-    mod8 <- NULL
-  }
+  mod5 <- load_model("TM05", c("LT04", "LT05"))
+  mod7 <- load_model("LE07", "LE07")
+  mod8 <- load_model("LC08", c("LC08", "LC09"))
   # which models classify these images: a line per model in classifications/classifier_models.csv
   used <- c(TM05 = !is.null(mod5), LE07 = !is.null(mod7), LC08 = !is.null(mod8))
   n_img <- c(TM05 = sum(image_df$satid %in% c("LT05", "LT04")), LE07 = sum(image_df$satid %in% "LE07"),
@@ -122,7 +120,7 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
       )}
     )
     
-    return(invisible(summarise_classifications(lss)))
+    return(invisible(summarise_classifications(lss, max_failed)))
     
   }
   
@@ -159,7 +157,7 @@ classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = 
     future.scheduling = 10
   )
   
-  return(invisible(summarise_classifications(lss)))
+  return(invisible(summarise_classifications(lss, max_failed)))
 }
 
 # Internal wrapper: an error in one image does not stop the whole run.
@@ -173,18 +171,24 @@ safe_classify <- function(imageid, ...) {
   })
 }
 
-# Internal: collect results, warn about failed images, return classified ids
-summarise_classifications <- function(lss) {
+# Internal: collect results, warn about failed images (stop when they are many), return classified ids
+summarise_classifications <- function(lss, max_failed = 0.05) {
+  ok <- vapply(lss, function(x) isTRUE(x$ok), logical(1))
+  message(sum(ok), " of ", length(lss), " image(s) classified (or already classified)")
   failed <- Filter(function(x) !x$ok && !is.na(x$msg), lss)
   if (length(failed) > 0) {
-    msgs <- vapply(failed, function(x) paste0(x$file, ": ", x$msg), character(1))
+    why <- vapply(failed, `[[`, character(1), "msg")
+    msgs <- paste0(vapply(failed, `[[`, character(1), "file"), ": ", why)
+    if (max_failed < 1 && (length(failed) == length(lss) || length(failed) > max(5, max_failed * length(lss)))) {
+      stop(length(failed), " of ", length(lss), " images could not be classified. The most common reason: ",
+           names(sort(table(why), decreasing = TRUE))[1], "\nThe first ones:\n", paste(utils::head(msgs, 5), collapse = "\n"),
+           if (any(ok)) "\nThe other images are classified: the same call goes on with the missing ones.", call. = FALSE)
+    }
     warning(length(failed), " image(s) could not be classified:\n",
             paste(utils::head(msgs, 20), collapse = "\n"),
             if (length(msgs) > 20) "\n..." else "",
             call. = FALSE)
   }
-  ok <- vapply(lss, function(x) isTRUE(x$ok), logical(1))
-  message(sum(ok), " of ", length(lss), " image(s) classified (or already classified)")
   # returned invisibly: printing hundreds of file names to the console helps nobody
   invisible(unlist(lapply(lss[ok], `[[`, "file")))
 }
@@ -193,341 +197,91 @@ summarise_classifications <- function(lss) {
 classifying_function <- function(imageid, image_df, predictor_dir, class_landsat_dir,
                                  base_landsat_dir, site_name, force = FALSE,
                                  mod8, mod7, mod5, paral = TRUE) {
-  # imageid <- image_df$file[[1]]
-  # Check if the classified raster already exists
-  if (!file.exists(paste0(class_landsat_dir, "/", imageid)) | force == TRUE) {
-    
-    # When distribute images across several cores, 
-    # turn internal parallelization off
-    if(paral){
-      terra::terraOptions(threads = 1) 
-      options(rf.cores = 1, mc.cores = 1)
-    }
-    
-    # Get the satellite ID from the image metadata
-    satid <- image_df %>% dplyr::filter(file == imageid) %>% dplyr::pull(satid)
-    
-    # Select the appropriate model variables based on the satellite ID
-    mod <- if (satid %in% c("LT05", "LT04")) mod5 else if (satid == "LE07") mod7 else mod8
-    mod_vars <- mod$vars
-    
-    # Read the Landsat image raster
-    r <- terra::rast(paste0(base_landsat_dir, "/", site_name, "/imagery/", imageid))
-    
-    r <- landsat_bands(r, satid, b1 = 0)
-    
-    # Mask pixels with QA value of 0
-    r[r[["QA"]] == 0] <- NA
+  out_file <- paste0(class_landsat_dir, "/", imageid)
+  if (file.exists(out_file) && !force) return(NULL)
 
-    # Only the predictors the model uses are calculated (each layer below is skipped otherwise)
-    uses <- function(pattern) any(grepl(pattern, mod_vars, fixed = TRUE))
-
-    # Add predictor rasters to the raster stack if they are used in the model
-    if ("esalc" %in% mod_vars) {
-      r[["esalc"]] <- terra::rast(paste0(predictor_dir, "/ESALC.tif"))
-    }
-    if ("esaw" %in% mod_vars) {
-      r[["esaw"]] <- terra::rast(paste0(predictor_dir, "/ESAW.tif"))
-    }
-    if ("slope" %in% mod_vars) {
-      r[["slope"]] <- terra::rast(paste0(predictor_dir, "/slope.tif")) / 100
-    }
-
-    # Check if the number of non-NA pixels is greater than 100
-    if (sum(!is.na(terra::values(r[[1]]))) > 100) {
-      # Calculate hillshade if it is used in the model
-      if ("hillshade" %in% mod_vars) {
-        dem <- terra::rast(dem_path(predictor_dir))
-        cen <- st_coordinates(st_transform(st_centroid(st_as_sfc(st_bbox(dem))), 4326))
-        sun <- landsat_sun(imageid, lon = cen[1, "X"], lat = cen[1, "Y"])
-        hill <- shade(terra::terrain(dem, "slope", unit = "radians"),
-                      terra::terrain(dem, "aspect", unit = "radians"), sun$elev, sun$az)
-        esaw <- terra::rast(paste0(predictor_dir, "/ESAW.tif"))
-        hill[esaw > 0.2] <- median(terra::values(hill, mat = FALSE), na.rm = TRUE)
-        hill <- fill_missing(hill)
-
-        r[["hillshade"]] <- hill
-      }
-
-      # Median Landsat differences, if used in the model
-      extra <- list()
-      if (uses("mr_diff")) {
-        idate <- as.character(lubridate::ymd(stringr::str_split(imageid, "_")[[1]][4]))
-        mo <- lubridate::month(idate)
-        # Use the median image of the same month, or of the nearest available
-        # month (circular distance, so December is next to January)
-        mr_files <- list.files(predictor_dir, pattern = "^medianlandsat_[0-9]+\\.tif$")
-        if (length(mr_files) == 0) {
-          stop("No medianlandsat_*.tif files found. Run calc_predictors() first.")
-        }
-        avail_mo <- as.numeric(gsub("medianlandsat_|\\.tif", "", mr_files))
-        mo_dist <- pmin(abs(avail_mo - mo), 12 - abs(avail_mo - mo))
-        mo_use <- avail_mo[which.min(mo_dist)]
-        mr <- terra::rast(paste0(predictor_dir, "/medianlandsat_", mo_use, ".tif"))
-
-        # Median image minus the image, for the band pairs the model was trained with (see median_pairs()).
-        # Only the differences the model uses (directly) are calculated.
-        img_layers <- median_pairs(satid, mod)
-        md_names <- paste0("mr_diff_", c("B1", "B2", "B3", "B4", "B5", "B6", "B7"))
-        # The surface temperature of Collection 2 is missing wherever its emissivity source (ASTER GED) has no
-        # data: the same blocks of pixels in every scene, up to ~10 % of a site. The Landsat 4-7 models use it
-        # (above), so those pixels had no class in any TM / ETM+ scene. The gaps are filled from the
-        # surroundings; an image without any temperature gets 0, the value of a missing temperature in the
-        # training data.
-        if ("B10" %in% img_layers[md_names %in% mod_vars]) {
-          r[["B10"]] <- fill_from_near(r[["B10"]], !is.na(r[["B5"]]), none = 0)
-        }
-        for (k in which(md_names %in% mod_vars)) {
-          x <- mr[[k]] - r[[img_layers[k]]]
-          names(x) <- md_names[k]
-          extra[[md_names[k]]] <- x
-        }
-        if (uses("mr_diff_B5_std5")) {
-          x <- terra::focal(r[["B5"]], w = 5, fun = "sd") - terra::focal(mr[["B5"]], w = 5, fun = "sd")
-          names(x) <- "mr_diff_B5_std5"
-          extra[["mr_diff_B5_std5"]] <- x
-        }
-        if (uses("mr_diff_B7_std5")) {
-          x <- terra::focal(r[["B7"]], w = 5, fun = "sd") - terra::focal(mr[["B7"]], w = 5, fun = "sd")
-          names(x) <- "mr_diff_B7_std5"
-          extra[["mr_diff_B7_std5"]] <- x
-        }
-      }
-
-      # Median indices, if used in the model
-      mi_names <- intersect(c("ndvi", "ndsi", "kbri", "swm", "bitm"), mod_vars)
-      if (length(mi_names)) {
-        mi <- terra::rast(paste0(predictor_dir, "/medianindices.tif"))
-        extra[["mi"]] <- mi[[mi_names]]
-      }
-
-      # Focal statistics, if used in the model (directly, or in a pair such as B5_min5_B7_min5)
-      filter <- matrix(1, nrow = 5, ncol = 5)
-      filter[ceiling(length(filter) / 2)] <- 0
-      vars_no_md <- gsub("mr_diff_B[57]_std5", "", mod_vars)   # (mr_diff_B5_std5 is not B5_std5)
-      in_vars <- function(nm) any(grepl(paste0("(^|_)", nm, "(_|$)"), vars_no_md))
-      for (b in c("B2", "B5", "B7")) {
-        if (in_vars(paste0(b, "_tpi"))) {
-          r[[paste0(b, "_tpi")]] <- r[[b]] - terra::focal(r[[b]], w = filter, fun = mean,
-                                                          na.policy = "omit", na.rm = TRUE)
-        }
-      }
-      for (st in c("min", "max", "sd")) {
-        for (b in c("B2", "B5", "B7")) {
-          nm <- paste0(b, "_", if (st == "sd") "std" else st, "5")
-          if (in_vars(nm)) {
-            r[[nm]] <- terra::focal(r[[b]], w = 5, fun = st, na.policy = "omit", na.rm = TRUE)
-          }
-        }
-      }
-
-      # Proportions of QA classes in the surroundings, if used in the model. The QA bits are read with
-      # vectorised bit operations (the same values as the earlier per-pixel intToBits(), which took
-      # ~1 s per layer and scene; pixels without data count as 0), and the cloud bit only once for the
-      # 5- and 25-pixel proportions.
-      probs_used <- intersect(c(paste0(c("cirrus", "cloud", "cshadow", "snow", "clear", "water"), "_probs5"),
-                                "cloud_probs25"), mod_vars)
-      if (length(probs_used)) {
-        qa_vals <- as.integer(terra::values(r[["QA"]], mat = FALSE))
-        qa_bit <- function(bit) {
-          b <- bitwAnd(bitwShiftR(qa_vals, bit - 1L), 1L)
-          b[is.na(b)] <- 0L
-          x <- r[[1]]
-          terra::values(x) <- b
-          x
-        }
-        fm5 <- terra::focalMat(terra::rast(ncols = 180, nrows = 180, xmin = 0), 5, "circle")
-        fm5[fm5 > 0] <- 1
-        qa_bits <- c(cirrus = 3L, cloud = 4L, cshadow = 5L, snow = 6L, clear = 7L, water = 8L)
-        cloud_bit <- NULL
-        for (k in names(qa_bits)) {
-          nm <- paste0(k, "_probs5")
-          if (nm %in% mod_vars) {
-            x <- qa_bit(qa_bits[[k]])
-            if (k == "cloud") cloud_bit <- x
-            r[[nm]] <- terra::focal(x, w = fm5, fun = "mean", na.policy = "omit", na.rm = TRUE)
-          }
-        }
-        if ("cloud_probs25" %in% mod_vars) {
-          fm25 <- terra::focalMat(terra::rast(ncols = 180, nrows = 180, xmin = 0), 25, "circle")
-          fm25[fm25 > 0] <- 1
-          if (is.null(cloud_bit)) cloud_bit <- qa_bit(qa_bits[["cloud"]])
-          r[["cloud_probs25"]] <- terra::focal(cloud_bit, w = fm25, fun = "mean", na.policy = "omit", na.rm = TRUE)
-        }
-        rm(qa_vals, cloud_bit)
-      }
-
-      # Combine all rasters into a single raster stack
-      if (length(extra)) r <- c(r, terra::rast(unname(extra)))
-      r[["QA"]][is.na(r[["B1"]])] <- NA
-      r[["QA"]][is.na(r[["B2"]])] <- NA
-      r[["QA"]][is.na(r[["B3"]])] <- NA
-      r[["QA"]][is.na(r[["B4"]])] <- NA
-      r[["QA"]][is.na(r[["B5"]])] <- NA
-      r[["QA"]][is.na(r[["B6"]])] <- NA
-      r[["QA"]][is.na(r[["B7"]])] <- NA
-
-      # The pixel table: QA, the bands and the calculated predictors only
-      keep <- intersect(names(r), unique(c("QA", paste0("B", 1:7), mod_vars, pair_layers_landsat)))
-      d <- as.data.frame(r[[keep]], na.rm = FALSE, cells = TRUE)
-      d <- d[!is.na(d$QA), , drop = FALSE]
-      for (v in grep("tpi$", names(d), value = TRUE)) d[[v]][is.na(d[[v]])] <- 0
-
-      if(nrow(d) == 0){
-
-        rr <- r[["QA"]]
-        rr[["class"]] <- NA
-        rr[["land"]] <- NA
-        rr[["water"]] <- NA
-        rr[["snow"]] <- NA
-        rr[["cloud"]] <- NA
-        rr[["artif"]] <- NA
-
-        rr <- rr[[-1]]
-        # plot(rr)
-        terra::writeRaster(rr, paste0(class_landsat_dir, "/", imageid),
-                           datatype = "INT1U", overwrite = T)
-
-        return(imageid)
-
-      } else {
-        # Normalised differences: only the pairs the model uses. The pairs are named in the order of
-        # pair_layers_landsat (the order the models were trained with), e.g. B5_B7, B5_min5_B7_min5.
-        pr <- landsat_pairs(names(d))
-        pr <- pr[pr$name %in% mod_vars, , drop = FALSE]
-        for (k in seq_len(nrow(pr))) {
-          d[[pr$name[k]]] <- (d[[pr$a[k]]] - d[[pr$b[k]]]) / (d[[pr$a[k]]] + d[[pr$b[k]]])
-        }
-
-        # NaN -> 0 and missing sd -> 0 (in the model's predictors), as in the training data
-        for (v in intersect(mod_vars, names(d))) {
-          if (is.numeric(d[[v]])) {
-            d[[v]][is.nan(d[[v]])] <- 0
-            if (grepl("_std", v)) d[[v]][is.na(d[[v]])] <- 0
-          }
-        }
-
-        # PREDICTIONS
-        # (random forest or LightGBM models: see s2_model(); predicted with s2_predict_probs())
-        mod <- s2_model_load(mod, threads = if (paral) 1 else NULL)
-        if (paral) release_core_binding()
-        
-        # Predict only pixels where all model predictors are available.
-        # Pixels with any missing predictor are left NA in the output instead
-        # of stopping the whole classification.
-        pred_vars <- base::intersect(mod$vars, names(d))
-        missing_vars <- setdiff(mod$vars, names(d))
-        if (length(missing_vars) > 0) {
-          stop("Predictors missing from the data: ", paste(missing_vars, collapse = ", "))
-        }
-        ok_rows <- stats::complete.cases(d[, pred_vars, drop = FALSE])
-        d <- d[ok_rows, , drop = FALSE]
-        
-        out_names <- c("class", "land", "water", "snow", "cloud", "artif")
-        vals <- matrix(NA_real_, nrow = terra::ncell(r), ncol = length(out_names))
-        
-        if (nrow(d) > 0) {
-          prob <- s2_predict_probs(mod, d)
-          if (nrow(prob) != nrow(d)) {
-            stop("The number of predictions does not match the number of predicted pixels.")
-          }
-          # columns by class label (1 land, 2 water, 3 snow, 4 cloud, 5 artif); 0 for classes the
-          # model does not have
-          vals[d$cell, 1] <- as.numeric(colnames(prob)[max.col(prob, ties.method = "first")])
-          vals[d$cell, 2:6] <- 0
-          lab_col <- c("1" = 2, "2" = 3, "3" = 4, "4" = 5, "5" = 6)
-          for (lab in base::intersect(colnames(prob), names(lab_col))) {
-            vals[d$cell, lab_col[[lab]]] <- round(prob[, lab] * 100)
-          }
-        }
-        rm(d)
-        
-        rr <- terra::rast(r[["QA"]], nlyrs = length(out_names), names = out_names)
-        terra::values(rr) <- vals
-        terra::writeRaster(rr, paste0(class_landsat_dir, "/", imageid),
-                           datatype = "INT1U", overwrite = TRUE)
-        
-        return(imageid)
-      }
-    } else { return(NULL) }
-  } else { return(NULL) }
-}
-
-# Internal: the image layers from which the mr_diff_B1 ... mr_diff_B7 predictors are made (median band minus image
-# band). A band belongs with its own median. In the training data of the Landsat 4-7 models made until
-# December 2026 (the random forests of April 2025, the LightGBM models of November) the images had no B1 layer, so
-# the 7 median bands were paired with the layers B2, B3, B4, B5, B6, B7 and B10 by mistake: mr_diff_B7 is the median
-# B7 minus the surface temperature. Those models need the same pairs here. They are known by the split points
-# of mr_diff_B7 (about -28000 instead of near 0); forests, and models without mr_diff_B7, by mr_diff_B1, which
-# TM and ETM+ do not have: leave it out of the training data of new models.
-median_pairs <- function(satid, mod) {
-  own <- paste0("B", 1:7)
-  if (satid %in% c("LC08", "LC09")) return(own)
-  shifted <- "mr_diff_B1" %in% mod$vars
-  if (mod$type == "lightgbm") {
-    txt <- strsplit(mod$model, "\n", fixed = TRUE)[[1]]
-    num <- function(key) as.numeric(unlist(strsplit(sub("^[^=]*=", "", txt[startsWith(txt, paste0(key, "="))]), " ")))
-    split_b7 <- num("threshold")[num("split_feature") == match("mr_diff_B7", mod$vars, nomatch = 0) - 1]
-    if (length(split_b7)) shifted <- stats::median(split_b7) < -15000
+  # Images are distributed across the cores: no parallel work inside one image
+  if (paral) {
+    terra::terraOptions(threads = 1)
+    options(rf.cores = 1, mc.cores = 1)
   }
-  if (shifted) c(own[-1], "B10") else own
-}
 
-# Internal: the layers of a Landsat image (SR_*, ST_*, QA_PIXEL, QA_RADSAT, in this order) under the names of the
-# OLI bands: B1-B7, B10 (surface temperature), QA, RADSAT. TM and ETM+ have no coastal band: B1 gets the
-# value `b1`. The few scenes without a surface temperature product (L2SR instead of L2SP in the name) have one
-# layer less: B10 is empty there.
-landsat_bands <- function(r, satid, b1 = NA) {
-  const <- function(v) { x <- r[[1]]; x[] <- v; x }
-  oli <- satid %in% c("LC08", "LC09")
-  n <- terra::nlyr(r)
-  if (n == 8 + oli && !any(grepl("^ST_", names(r)))) r <- c(r[[seq_len(n - 2)]], const(NA), r[[(n - 1):n]])
-  if (!oli) r <- c(const(b1), r)
-  names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
-  r
-}
+  # The model of the image's sensor
+  satid <- image_df %>% dplyr::filter(file == imageid) %>% dplyr::pull(satid)
+  sensor <- landsat_sensor(satid[1])
+  mod <- switch(sensor, TM05 = mod5, LE07 = mod7, LC08 = mod8)
 
-# Internal: fill the missing cells of a layer inside `where` from their surroundings: means over blocks of 5,
-# 15, 45, ... cells, interpolated to the cells, the finest block size that has data near the cell. A layer
-# without any data gets the value `none`.
-fill_from_near <- function(x, where, none = NA) {
-  need <- terra::ifel(is.na(x) & where, 1, NA)
-  if (terra::global(need, "notNA")[1, 1] == 0) return(x)
-  if (terra::global(x, "notNA")[1, 1] == 0) return(stats::setNames(terra::ifel(where, none, NA), names(x)))
-  out <- x
-  f <- 5
-  repeat {
-    a <- terra::aggregate(x, f, "mean", na.rm = TRUE)
-    b <- terra::resample(a, x, method = "bilinear")
-    out <- terra::ifel(is.na(out) & where, b, out)
-    left <- terra::global(terra::ifel(is.na(out) & where, 1, NA), "notNA")[1, 1]
-    if (left == 0) break
-    if (f >= max(dim(x)[1:2])) {                              # corners the interpolation does not reach
-      out <- terra::ifel(is.na(out) & where, terra::global(x, "mean", na.rm = TRUE)[1, 1], out)
-      break
+  # The predictors: the same two functions make the training data of the models
+  st <- landsat_feature_stack(imageid, paste0(base_landsat_dir, "/", site_name, "/imagery"), predictor_dir,
+                              vars = mod$vars, median_pairs = model_median_pairs(mod, sensor))
+  if (is.null(st)) return(NULL)
+  d <- as.data.frame(st, na.rm = FALSE, cells = TRUE)
+  d <- d[!is.na(d$QA), , drop = FALSE]
+
+  out_names <- c("class", "land", "water", "snow", "cloud", "artif")
+  vals <- matrix(NA_real_, nrow = terra::ncell(st), ncol = length(out_names))
+
+  if (nrow(d) > 0) {
+    d <- landsat_prep_predictors(d, mod$vars)
+    missing_vars <- setdiff(mod$vars, names(d))
+    if (length(missing_vars) > 0) {
+      stop("Predictors missing from the data: ", paste(missing_vars, collapse = ", "))
     }
-    f <- f * 3
+    # Only pixels where all predictors are available are predicted; the others stay NA in the output. LightGBM
+    # models do without the land cover class where the map has none (open sea).
+    need <- if (mod$type == "lightgbm") setdiff(mod$vars, "esalc") else mod$vars
+    d <- d[stats::complete.cases(d[, need, drop = FALSE]), , drop = FALSE]
   }
-  names(out) <- names(x)
-  out
-}
+  if (nrow(d) > 0) {
+    # (random forest or LightGBM models: see s2_model(); predicted with s2_predict_probs())
+    mod <- s2_model_load(mod, threads = if (paral) 1 else NULL)
+    if (paral) release_core_binding()
+    prob <- s2_predict_probs(mod, d)
+    if (nrow(prob) != nrow(d)) {
+      stop("The number of predictions does not match the number of predicted pixels.")
+    }
+    # columns by class label (1 land, 2 water, 3 snow, 4 cloud, 5 artif); 0 for classes the
+    # model does not have
+    vals[d$cell, 1] <- as.numeric(colnames(prob)[max.col(prob, ties.method = "first")])
+    vals[d$cell, 2:6] <- 0
+    lab_col <- c("1" = 2, "2" = 3, "3" = 4, "4" = 5, "5" = 6)
+    for (lab in base::intersect(colnames(prob), names(lab_col))) {
+      vals[d$cell, lab_col[[lab]]] <- round(prob[, lab] * 100)
+    }
+  }
 
-# Internal: the layers of the Landsat band pairs (normalised differences), in the order the models were
-# trained with: a pair of layers a and b (a before b) is named "a_b"
-pair_layers_landsat <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7",
-                         "B5_min5", "B7_min5", "B5_max5", "B7_max5", "B5_std5", "B7_std5",
-                         "mr_diff_B5_std5", "mr_diff_B7_std5")
-landsat_pairs <- function(nms) {
-  layers <- pair_layers_landsat[pair_layers_landsat %in% nms]
-  if (length(layers) < 2) return(data.frame(a = character(0), b = character(0), name = character(0)))
-  cb <- utils::combn(layers, 2)
-  data.frame(a = cb[1, ], b = cb[2, ], name = paste(cb[1, ], cb[2, ], sep = "_"), stringsAsFactors = FALSE)
+  rr <- terra::rast(st[["QA"]], nlyrs = length(out_names), names = out_names)
+  terra::values(rr) <- vals
+  terra::writeRaster(rr, out_file, datatype = "INT1U", overwrite = TRUE)
+  imageid
 }
 
 # Internal helper function to calculate a mode
 getmode <- function(v) {
   uniqv <- unique(v)
   uniqv[which.max(tabulate(match(v, uniqv)))]
+}
+
+# Internal: a warning when images of the site were classified with other models than the ones in use now (files: named
+# vector, sensor = path of the model file), as far as the record tells: two models in one time series can look like a
+# change of the snow. Classifying all images again (force = TRUE) starts a new account.
+warn_other_models <- function(class_dir, files) {
+  f <- file.path(class_dir, "classifier_models.csv")
+  if (!length(files) || !file.exists(f)) return(invisible(NULL))
+  rec <- tryCatch(utils::read.csv(f, stringsAsFactors = FALSE), error = function(e) NULL)
+  if (!all(c("sensor", "model_md5", "model_date", "images", "redone") %in% names(rec))) return(invisible(NULL))
+  md5 <- tools::md5sum(files)
+  other <- unlist(lapply(names(files), function(s) {
+    r <- rec[rec$sensor == s, , drop = FALSE]
+    r <- r[seq_len(nrow(r)) >= max(c(1, which(r$redone %in% TRUE))), , drop = FALSE]
+    r <- r[r$model_md5 != md5[[match(s, names(files))]], , drop = FALSE]
+    if (nrow(r)) paste0(sum(r$images), " of ", s, " (model of ", paste(unique(r$model_date), collapse = ", "), ")")
+  }))
+  if (length(other)) {
+    warning("Images of this site were classified with other models than the ones in use now: ", paste(other, collapse = "; "),
+            ". Classify all images with the same models (force = TRUE).", call. = FALSE)
+  }
+  invisible(NULL)
 }
 
 # Internal: keeps a record of which classifier models classified the images of a site: one line per run and
