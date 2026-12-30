@@ -12,7 +12,8 @@ classify_sentinel2(
   workers = 1,
   force = FALSE,
   chunk_cells = 250000,
-  memmax = 2
+  memmax = 2,
+  max_failed = 0.05
 )
 }
 \arguments{
@@ -39,6 +40,9 @@ using too much memory), the images not yet classified are classified with half a
 
 \item{memmax}{Maximum memory (GB) terra may use per worker before it works through temporary files
 (default 2; see \code{\link[=calc_predictors_s2]{calc_predictors_s2()}}). Plan roughly \code{workers * (memmax + 2)} GB of memory.}
+
+\item{max_failed}{Share of images that may fail before the function stops with an error, see
+\code{\link[=classify_landsat]{classify_landsat()}}.}
 }
 \value{
 The file names of the classified images.

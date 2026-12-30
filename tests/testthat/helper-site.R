@@ -48,3 +48,10 @@ fake_site <- function(st_gap = 11:14) {
   list(base = base, site = site, img = img, files = files,
        table = data.frame(file = files, satid = substr(files, 1, 4), date = as.Date(c("2020-05-15", "1995-05-20"))))
 }
+
+# A small LightGBM model on the matrix x; y: 0, 1, ... in the order of the classes
+tiny_model <- function(x, y, classes = c("1", "3"), info = NULL) {
+  b <- lightgbm::lgb.train(list(objective = "multiclass", num_class = length(classes), num_threads = 1, verbose = -1),
+                           lightgbm::lgb.Dataset(x, label = y), nrounds = 5)
+  s2_model(b, vars = colnames(x), classes = classes, info = info)
+}

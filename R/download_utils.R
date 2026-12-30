@@ -510,7 +510,7 @@ screen_acquisitions <- function(features, acq, qa_url, cls, exte, reso, crs_wkt,
   if (is.null(prio)) prio <- rep(0, length(features))
   jobs <- lapply(groups, function(ix) list(urls = urls[ix], ids = ids[ix], prio = prio[ix]))
   if (!is.null(workers) && workers != future::nbrOfWorkers()) {
-    restore <- use_workers(workers, network = TRUE)
+    restore <- use_workers(workers)
     on.exit(restore(), add = TRUE)
   }
   k <- future::nbrOfWorkers(); watch <- if (is.null(rounds$watch)) new_watch() else rounds$watch

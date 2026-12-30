@@ -10,7 +10,8 @@ classify_landsat(
   base_landsat_dir,
   model_dir = NULL,
   workers = 1,
-  force = FALSE
+  force = FALSE,
+  max_failed = 0.05
 )
 }
 \arguments{
@@ -28,6 +29,10 @@ model missing from the directory: the models included in snowman (\code{\link[=s
 session (\code{parallelly::availableCores()}) are used.}
 
 \item{force}{Logical, if TRUE classification will be run also for images with previously classified.}
+
+\item{max_failed}{A few images that cannot be classified (e.g. damaged files) only give a warning. When more
+than this share of the images fail (default 5 \%, and more than 5 images), or all of them, the function stops with
+an error, after the others have been classified. 1: never.}
 }
 \value{
 Invisibly, the file names of the classified images (a count is printed as a message).

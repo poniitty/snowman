@@ -107,7 +107,7 @@ lss <- classify_landsat(image_df,
                         workers = n_workers)
 ```
 
-Each classified image has six layers: `class` (1 land, 2 water, 3 snow or ice, 4 cloud, 5 artefact) and the class probabilities in percent (`land`, `water`, `snow`, `cloud`, `artif`). Only the predictors the model uses are calculated. To use your own models instead of the bundled ones, give their folder in `model_dir`.
+Each classified image has six layers: `class` (1 land, 2 water, 3 snow or ice, 4 cloud, 5 artefact) and the class probabilities in percent (`land`, `water`, `snow`, `cloud`, `artif`). Only the predictors the model uses are calculated. To use your own models instead of the bundled ones, give their folder in `model_dir`; `landsat_feature_stack()` and `landsat_prep_predictors()` calculate the same predictors for the training data, and `check_landsat_model()` tells whether a model fits.
 
 ### 4. Calculate the snow metrics
 

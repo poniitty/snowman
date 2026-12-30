@@ -674,7 +674,7 @@ geo_solve <- function(sc, info, todo, waiting, chk, grid, tmp_dir, redownload, w
 # Internal: fetch_scene() for several scenes, in parallel, with the retries of download_rounds(). TRUE or the error message for
 # each; attribute "no_archive": the archive was busy or out of reach for too long.
 fetch_scenes <- function(files, dx, dy, out, grid, workers = 1, one_row = rep(FALSE, length(files))) {
-  restore <- use_workers(max(1L, min(as.integer(workers), length(files))), network = TRUE)
+  restore <- use_workers(max(1L, min(as.integer(workers), length(files))))
   on.exit(restore(), add = TRUE)
   jobs <- lapply(seq_along(files), function(k) list(file = files[k], dx = dx[k], dy = dy[k], out = out[k], one_row = one_row[k]))
   x <- download_rounds(jobs, fetch_one, list(grid = grid), image_dir = dirname(out[1]), file_fun = function(j) basename(j$file),

@@ -1,3 +1,28 @@
+# snowman 0.4.2 (2026-12-30)
+
+## Training data and classification use the same code
+
+* **`landsat_feature_stack()` and `landsat_prep_predictors()`** calculate the predictors of the Landsat classifiers. `classify_landsat()` uses
+  them, and training data can be gathered with them, so that a model gets the same predictors in both, as it has been for Sentinel-2 all
+  along. The classifications do not change (48 images of all sensors compared).
+* **`check_landsat_model()`** checks that a model file fits: every predictor can be calculated for the sensor, with the same name, order and
+  unit as in the training data; the classes are known; the bands of the median image are paired as in the training data; the model predicts.
+  `classify_landsat()` checks each model before it uses it, and stops with the reasons.
+* New TM and ETM+ models note in `info$median_pairs` that each band of the median image is compared with the same band of the image
+  (`"own"`). The models of November 2026, which are one band off, are still recognised and used as before.
+
+* `classify_landsat()` and `classify_sentinel2()` warn when some of the site's images were classified with another model than the one in use now
+  (`classifications/classifier_models.csv`): kinos and ruska should not get a mixture. `force = TRUE` classifies them all again.
+* **When more than `max_failed` of the images (default 5 %, and more than 5 images) cannot be classified, `classify_landsat()` and
+  `classify_sentinel2()` stop with an error** that names the reason, after they have saved the others. Before, they only gave a warning,
+  even if every image had failed. `max_failed = 1` never stops.
+
+## Fix
+
+* **A script that is not run in RStudio could hang for ever.** On Linux, after a few images had been classified in the main process (10 or
+  fewer), a later call with parallel workers never ended: the forked workers waited for threads of LightGBM that existed only in the main
+  process. All parallel steps now use separate R processes, as in RStudio.
+
 # snowman 0.4.1 (2026-12-30)
 
 * `classify_landsat()` and `classify_sentinel2()` keep a record of the classifier models they used:

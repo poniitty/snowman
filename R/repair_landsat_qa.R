@@ -33,9 +33,9 @@ repair_landsat_qa <- function(site_name, base_landsat_dir, repair = TRUE, min_sh
   img_dir <- file.path(base_landsat_dir, site_name, "imagery")
   files <- list.files(img_dir, pattern = "^L[A-Z][0-9]{2}_L2.*GMT\\.tif$")
   if (!length(files)) stop("No Landsat images in ", img_dir, call. = FALSE)
-  share <- if (workers > 1 && .Platform$OS.type == "unix") {
-    unlist(parallel::mclapply(file.path(img_dir, files), qa_invalid_share, mc.cores = workers))
-  } else vapply(file.path(img_dir, files), qa_invalid_share, numeric(1), USE.NAMES = FALSE)
+  restore_plan <- use_workers(cpu_workers(workers, "the check of the quality flags"))
+  on.exit(restore_plan(), add = TRUE)
+  share <- future.apply::future_vapply(file.path(img_dir, files), qa_invalid_share, numeric(1), USE.NAMES = FALSE)
   hit <- which(is.finite(share) & share >= min_share)
   out <- data.frame(file = files[hit], share = round(share[hit], 4))
   message(length(hit), " of ", length(files), " Landsat image(s) have averaged quality flags")
