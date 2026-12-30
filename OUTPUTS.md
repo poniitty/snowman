@@ -163,6 +163,10 @@ One GeoTIFF per image, same name and grid as the image, `INT1U`, 6 layers:
 - **Caution:** because of those static predictors, the water and snow probabilities carry the
   site's usual pattern even when an image is of another place or garbled. Check the geolocation
   (`locate_landsat()`) rather than trusting a plausible-looking classification.
+- `classifier_models.csv` in the same folder records which models classified the images: one line per
+  run of `classify_landsat()` / `classify_sentinel2()` and model (`time`, `snowman_version`, `sensor`,
+  `model_file`, its MD5 checksum `model_md5` and date, the number of `images`, and whether existing
+  classifications were `redone`). Classifications made before version 0.4.1 have no record.
 
 A pixel's observation counts as snow-free when `land + water` is high, as snow when `snow` is high,
 and as unknown when it is cloud or near cloud (see `calc_snow_variables()`).

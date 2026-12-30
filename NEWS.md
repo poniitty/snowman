@@ -1,3 +1,11 @@
+# snowman 0.4.1 (2026-12-30)
+
+* `classify_landsat()` and `classify_sentinel2()` keep a record of the classifier models they used:
+  `classifications/classifier_models.csv`, one line per run and model, with the model file's MD5 checksum, its date,
+  the snowman version and the number of images. The classifications of a site are made over many runs and are the
+  input of kinos and ruska; nothing in the site folder said which model had made them.
+* An unused internal function removed.
+
 # snowman 0.4.0 (2026-12-29)
 
 ## Failed downloads: the reason decides what happens
