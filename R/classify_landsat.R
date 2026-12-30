@@ -220,7 +220,8 @@ classifying_function <- function(imageid, image_df, predictor_dir, class_landsat
 
   # The predictors: the same two functions make the training data of the models
   st <- landsat_feature_stack(imageid, paste0(base_landsat_dir, "/", site_name, "/imagery"), predictor_dir,
-                              vars = mod$vars, median_pairs = model_median_pairs(mod, sensor))
+                              vars = mod$vars, median_pairs = model_median_pairs(mod, sensor),
+                              flat_slope = mod$info$flat_slope)
   if (is.null(st)) return(NULL)
   d <- as.data.frame(st, na.rm = FALSE, cells = TRUE)
   d <- d[!is.na(d$QA), , drop = FALSE]

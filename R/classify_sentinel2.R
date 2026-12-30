@@ -456,7 +456,6 @@ s2_static_predictors <- function(tmpl, predictor_dir) {
 
   # Slope from the 30 m DEM (no facets from an interpolated DEM), interpolated to 10 m
   slp <- terra::project(terra::terrain(dem30, "slope", unit = "degrees"), tmpl, method = "bilinear")
-  slp[esaw > 0.2] <- 0
   slp[is.na(slp)] <- 0
   names(slp) <- "slope"
   terra::writeRaster(round(slp * 100), file.path(predictor_dir, "slope.tif"), overwrite = TRUE, datatype = "INT2U")
@@ -603,9 +602,12 @@ s2_interp_months <- function(M, tt) {
 #' @param baseline Processing baseline of the scene, or NA (see [read_sentinel2()]).
 #' @param vars Optional names of the model predictors: only the layers needed for them are calculated.
 #' NULL (default) calculates all.
+#' @param flat_slope Ground less steep than this (degrees) counts as flat, water or land: slope 0 and the hillshade of level
+#' ground, see [landsat_feature_stack()]. NULL (default): as in the training data until now, slope is 0 and hillshade the median
+#' of the landscape where ESA WorldCover has more than 20 % water. [classify_sentinel2()] takes it from `info$flat_slope` of the model.
 #' @return A SpatRaster.
 #' @export
-s2_feature_stack <- function(file, image_dir, predictor_dir, baseline = NA, vars = NULL) {
+s2_feature_stack <- function(file, image_dir, predictor_dir, baseline = NA, vars = NULL, flat_slope = NULL) {
   need <- function(...) {
     is.null(vars) || any(vapply(c(...), function(v) any(grepl(v, vars, fixed = TRUE)), logical(1)))
   }
@@ -667,8 +669,21 @@ s2_feature_stack <- function(file, image_dir, predictor_dir, baseline = NA, vars
   esaw <- pfile("ESAW.tif"); names(esaw) <- "esaw"
   if (need("esaw")) out <- c(out, esaw)
   if (need("esalc")) { x <- pfile("ESALC.tif"); names(x) <- "esalc"; out <- c(out, x) }
-  if (need("slope")) { x <- pfile("slope.tif") / 100; names(x) <- "slope"; out <- c(out, x) }
-  if (need("hillshade")) out <- c(out, s2_hillshade(file, predictor_dir, tmpl, esaw))
+  if (need("slope") || need("hillshade")) {
+    if (is.null(flat_slope)) {
+      x <- pfile("slope.tif") / 100
+      x[esaw > 0.2] <- 0                          # (in slope.tif itself until snowman 0.5.0)
+      flat <- NULL
+    } else {                                      # from the 30 m DEM, without the water of WorldCover
+      x <- terra::project(terra::terrain(terra::rast(dem_path(predictor_dir, "30")), "slope", unit = "degrees"), tmpl, method = "bilinear")
+      x[is.na(x)] <- 0
+      flat <- x < flat_slope
+      x[flat] <- 0
+    }
+    names(x) <- "slope"
+    if (need("slope")) out <- c(out, x)
+    if (need("hillshade")) out <- c(out, s2_hillshade(file, predictor_dir, tmpl, esaw, flat))
+  }
 
   # Scene-classification proportions in the surroundings
   scl <- r[["SCL"]]
@@ -693,7 +708,7 @@ s2_feature_stack <- function(file, image_dir, predictor_dir, baseline = NA, vars
 }
 
 # Internal: hillshade with the sun position at the acquisition time, from the 30 m DEM
-s2_hillshade <- function(file, predictor_dir, tmpl, esaw) {
+s2_hillshade <- function(file, predictor_dir, tmpl, esaw, flat = NULL) {
   dem <- terra::rast(dem_path(predictor_dir, "30"))
   p <- strsplit(gsub("GMT.tif$", "", basename(file)), "_")[[1]]
   time <- lubridate::ymd_hms(paste(p[4], p[6]))
@@ -702,7 +717,11 @@ s2_hillshade <- function(file, predictor_dir, tmpl, esaw) {
   hill <- terra::shade(terra::terrain(dem, "slope", unit = "radians"),
                        terra::terrain(dem, "aspect", unit = "radians"), sun$elev, sun$az)
   hill <- terra::project(hill, tmpl, method = "bilinear")
-  hill[esaw > 0.2] <- stats::median(terra::values(hill, mat = FALSE), na.rm = TRUE)
+  if (is.null(flat)) {
+    hill[esaw > 0.2] <- stats::median(terra::values(hill, mat = FALSE), na.rm = TRUE)
+  } else {
+    hill <- terra::ifel(flat, sin(sun$elev * pi / 180), hill)
+  }
   hill <- s2_fill_na(hill, complete = TRUE)
   names(hill) <- "hillshade"
   hill
@@ -892,7 +911,8 @@ classify_s2_image <- function(f, image_df, image_dir, predictor_dir, class_dir, 
   mod <- s2_model_load(mod, threads = if (paral) 1 else NULL)
   if (paral) release_core_binding()
   vars <- mod$vars
-  st <- s2_feature_stack(f, image_dir, predictor_dir, baseline = s2_baseline(image_df, f), vars = vars)
+  st <- s2_feature_stack(f, image_dir, predictor_dir, baseline = s2_baseline(image_df, f), vars = vars,
+                         flat_slope = mod$info$flat_slope)
   if (sum(!is.na(terra::values(st[["B04"]], mat = FALSE))) <= 100) return(NULL)
   missing <- setdiff(vars, c(names(st), s2_pair_names(names(st))))
   if (length(missing) > 0) stop("Predictors missing: ", paste(missing, collapse = ", "))

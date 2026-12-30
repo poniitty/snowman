@@ -59,6 +59,9 @@
 #' @param chunk_cells Approximate number of pixels processed at a time. Lower values
 #' reduce memory use (memory scales with chunk_cells x number of images). NULL (default): about
 #' 40 million / number of images (e.g. 50000 pixels for 800 images), at most 200000.
+#' @param water_min_obs,water_max_snow The water layer: a pixel is water if it was classified more often as water than as land,
+#' has at least `water_min_obs` (default 5) images with one of the two classes, and was snow (or ice) in at most the share
+#' `water_max_snow` (default 0.9) of its cloud-free images.
 #' @return A SpatRaster object containing the snow variables (also written to
 #' `<base_landsat_dir>/<site_name>/snow_variables.tif`, where e.g. the ruska and kinos packages read
 #' it; an existing file is replaced), multi-year averages over all images
@@ -74,7 +77,9 @@
 #' measure of reliability (they grow with fewer, noisier or badly timed observations) rather than as
 #' calibrated confidence intervals. The observation density at the critical times:
 #' `melt_nobs`, `ns_nobs` (observations within +-`window` days of melt-out and onset, over all
-#' years); and `esalc`, `elevation`, `ndvi`. The settings (package version, sensor, method, image
+#' years); the water: `water` (1 water, 0 not, NA never seen without clouds) and `water_share` (images with water as a share of those
+#' with water or land, NA with fewer than `water_min_obs`), from the classes of all images; and `esalc`, `elevation`, `ndvi`.
+#' Where there is no land cover (ESA WorldCover leaves out Antarctica), `esalc` is 8 on this water and 0 elsewhere. The settings (package version, sensor, method, image
 #' period, thresholds) are stored with the result as metadata tags: see `terra::metags(result)`.
 #' @examples
 #' \dontrun{
@@ -128,7 +133,8 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
                                 missing_months = c("low_sun", "all", "none"),
                                 lambdas = 10^seq(-2, 6, by = 0.5), knots = c("pixel", "landscape"),
                                 knot_step = 10, min_images = 50, max_cloud = 0.8, min_prob = 20,
-                                min_obs = 20, threshold = 0.5, window = 30, temp_dir = NULL) {
+                                min_obs = 20, threshold = 0.5, window = 30, temp_dir = NULL,
+                                water_min_obs = 5, water_max_snow = 0.9) {
   method <- match.arg(method)
   knots <- match.arg(knots)
   missing_months <- match.arg(missing_months)
@@ -176,10 +182,13 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
       snow_proportion_own = as.numeric(NA)
     )
   
-  # Calculate snow proportions for each image
+  # Calculate snow proportions for each image, and count the classes of each pixel for the water layer
+  counts <- NULL
   for (imageid in image_df %>% pull(file)) {
     r <- rast(paste0(class_landsat_dir, "/", imageid))
     vr2 <- values(r[[1]], mat = FALSE)
+    if (is.null(counts)) counts <- matrix(0L, length(vr2), 3, dimnames = list(NULL, c("land", "water", "snow")))
+    for (k in 1:3) counts[, k] <- counts[, k] + (vr2 %in% k)
     
     image_df[image_df$file == imageid, "cloud_proportion_own"] <- round(mean(vr2 == 4, na.rm = TRUE), 3)
     image_df[image_df$file == imageid, "clear_proportion_own"] <- round(mean(vr2 < 4, na.rm = TRUE), 3)
@@ -388,6 +397,18 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
   if (fact > 1) esalc <- aggregate(esalc, fact, getmode)
   rs[["esalc"]] <- project(esalc, rs, method = "near")
   
+  # Water as the images show it (WorldCover is from one year, misses some water, takes some shaded slopes for water and
+  # leaves out Antarctica)
+  wat <- classified_water(counts, water_min_obs, water_max_snow)
+  for (nm in names(wat)) {
+    rs[[nm]] <- terra::setValues(rtemp, wat[[nm]])
+  }
+  # without any land cover the classified water takes its place, so that kinos and ruska find the water (8; 0 elsewhere)
+  if (!any(terra::values(rs[["esalc"]], mat = FALSE) > 0, na.rm = TRUE)) {
+    rs[["esalc"]] <- terra::ifel(is.na(rs[["water"]]) | rs[["water"]] == 0, 0, 8)
+    message("No land cover at this site: esalc has only the water of the classified images (8)")
+  }
+  
   dem <- rast(dem_path(predictor_dir))
   rs[["elevation"]] <- project(dem, rs)
   
@@ -402,7 +423,7 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
             images = nrow(image_df), first_image = as.character(min(img_dates)),
             last_image = as.character(max(img_dates)), min_images = min_images, max_cloud = max_cloud,
             min_prob = min_prob, min_obs = min_obs, threshold = threshold, window = window,
-            missing_months = missing_months,
+            missing_months = missing_months, water_min_obs = water_min_obs, water_max_snow = water_max_snow,
             pseudo_snow_months = if (is.null(extradf)) "" else paste(unique(extradf$month), collapse = ","))
   try(terra::metags(rs) <- tags, silent = TRUE)
 
@@ -417,6 +438,17 @@ calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers =
   message("Snow variables written to ", out_file)
 
   return(rs)
+}
+
+# Internal: water from the classes of all images. counts: a matrix with the number of images in which each pixel was land,
+# water and snow. Water: more often water than land. Shaded slopes are water in some images only, mostly with a low sun, and
+# land in others. Pixels under snow or ice nearly always are not called water: the few open days say little.
+classified_water <- function(counts, min_obs = 5, max_snow = 0.9) {
+  open <- counts[, "water"] + counts[, "land"]
+  seen <- open + counts[, "snow"]
+  water <- as.numeric(counts[, "water"] > counts[, "land"] & open >= min_obs & counts[, "snow"] <= max_snow * seen)
+  water[seen == 0] <- NA
+  list(water = water, water_share = ifelse(open >= min_obs, counts[, "water"] / pmax(open, 1), NA_real_))
 }
 
 # Internal Function to Read Classifications.

@@ -86,7 +86,7 @@ test_that("the predictors are the differences, shares and pairs that they should
     }
     expect_equal(d$B5_B7, (d$B5 - d$B7) / (d$B5 + d$B7))
     expect_equal(d$B5_min5_B7_min5, (d$B5_min5 - d$B7_min5) / (d$B5_min5 + d$B7_min5))
-    expect_equal(d$slope, rep(2.86, 900)); expect_equal(unique(as.character(d$esalc)), "30")
+    expect_equal(stats::median(d$slope), 2.862, tolerance = 1e-3); expect_equal(unique(as.character(d$esalc)), "30")
     expect_equal(range(d$snow_probs5), c(0, 1)); expect_equal(max(d$cloud_probs25), 0)
     expect_false(any(c("B10", "RADSAT") %in% names(d)))
     if (!oli) expect_false(any(c("B1", "mr_diff_B1") %in% names(d)))
@@ -114,7 +114,7 @@ test_that("a model trained on the predictors gives the same probabilities in the
     y <- as.integer(ifelse(stats::runif(900) < 0.2, !snow, snow)) * 2L                  # 0 land, 2 snow, with wrong labels
     y[sample(900, 60)] <- 1L
     m <- tiny_model(s2_model_matrix(d, landsat_predictor_names(sensor)), y, classes = c("1", "2", "3"),
-                    info = list(sensor = sensor, median_pairs = "own"))
+                    info = list(sensor = sensor, median_pairs = "own", flat_slope = 2))
     saveRDS(m, file.path(models, paste0("latest_", sensor, ".rds")))
     expect_message(check_landsat_model(file.path(models, paste0("latest_", sensor, ".rds"))), "fits snowman")
     want[[f]] <- s2_predict_probs(m, d) * 100
@@ -255,4 +255,30 @@ test_that("very dark pixels of Sentinel-2 before baseline 04.00 are read as the 
   expect_equal(unname(v[2, c("B03", "B04", "B11")]), c(1, 1, 90))
   # after 04.00 a 0 is always missing data
   expect_true(all(is.na(terra::values(read_sentinel2(new, d))[, "B02"])))
+})
+
+test_that("terrain without a water mask for new models, with that of WorldCover for the earlier ones", {
+  s <- fake_site(); on.exit(unlink(s$base, recursive = TRUE)); pred <- file.path(s$base, s$site, "predictors")
+  t0 <- terra::rast(file.path(s$img, s$files[1]))[[1]]; n <- terra::ncell(t0)
+  # left half: a lake (WorldCover) with artefacts of the DEM of up to 1 degree; right half: a slope
+  lake <- terra::xFromCell(t0, seq_len(n)) < 5e5 + 450; set.seed(1)
+  z <- ifelse(lake, 500 + runif(n, 0, 0.2), 500 + (terra::xFromCell(t0, seq_len(n)) - 5e5 - 450) / 2)
+  put <- function(v, f) { x <- terra::rast(t0); terra::values(x) <- v; terra::writeRaster(x, file.path(pred, f), overwrite = TRUE) }
+  put(z, "COPDEM.tif"); put(as.numeric(lake), "ESAW.tif"); put(ifelse(lake, 40, 2657), "slope.tif")
+  stk <- function(...) terra::values(landsat_feature_stack(s$files[1], s$img, pred, vars = c("slope", "hillshade"), ...))
+  new <- stk(); old <- stk(flat_slope = NULL)
+  col <- rep(1:30, 30); row <- rep(1:30, each = 30); inner <- row %in% 3:28
+  expect_true(all(new[inner & col %in% 3:13, "slope"] == 0)); expect_equal(new[inner & col %in% 18:28, "slope"], rep(26.57, 26 * 11), tolerance = 1e-3)
+  sun <- landsat_sun(s$files[1], lon = 21.4, lat = 68.5)
+  expect_equal(unique(round(new[inner & col %in% 3:13, "hillshade"], 2)), round(sin(sun$elev * pi / 180), 2))
+  # WorldCover does not reach the new models
+  put(rep(0, n), "ESAW.tif"); put(rep(3000, n), "slope.tif"); again <- stk()
+  k <- inner & col %in% 2:29      # (the outermost pixels have the slope of slope.tif)
+  expect_equal(again[k, "slope"], new[k, "slope"]); expect_equal(again[k, "hillshade"], new[k, "hillshade"], tolerance = 1e-6)
+  # earlier models: slope 0 and the median of the hillshade on the water of WorldCover
+  expect_true(all(old[lake, "slope"] == 0)); expect_true(all(old[!lake, "slope"] > 26)); expect_length(unique(old[lake, "hillshade"]), 1)
+  # the model tells which: classify_landsat() passes it on
+  y <- rep(0:1, each = 300); x <- cbind(slope = 20 * y + runif(600))
+  expect_silent(check_landsat_model(tiny_model(x, y, info = list(flat_slope = 2)), "LC08", quiet = TRUE))
+  expect_error(check_landsat_model(tiny_model(x, y, info = list(flat_slope = "2 degrees")), "LC08"), "flat_slope")
 })

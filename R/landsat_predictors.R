@@ -40,6 +40,9 @@ landsat_predictor_names <- function(sensor, shifted = FALSE) {
 #' @param median_pairs The image band that is subtracted from each band of the median image: `"own"` (default), the
 #' same band; `"shifted"`, the next one, as in the training data of the TM and ETM+ models made until December
 #' 2026.
+#' @param flat_slope Ground less steep than this (degrees) counts as flat, water or land: its slope is 0 and its hillshade that
+#' of level ground (the sine of the sun's elevation). Default 2. NULL: as for the models made until December 2026 (without
+#' `info$flat_slope`), slope is 0 and hillshade the median of the landscape where ESA WorldCover has more than 20 % water.
 #' @return A SpatRaster with the quality flags (`QA`, NA where a band has no data), the bands (`B1`-`B7`, with the
 #' names of the OLI bands; no `B1` for TM and ETM+) and the predictors, or NULL if at most 100 pixels have data.
 #' @examples
@@ -49,7 +52,8 @@ landsat_predictor_names <- function(sensor, shifted = FALSE) {
 #' d <- landsat_prep_predictors(terra::extract(st, points, ID = FALSE))
 #' }
 #' @export
-landsat_feature_stack <- function(file, image_dir, predictor_dir, vars = NULL, median_pairs = c("own", "shifted")) {
+landsat_feature_stack <- function(file, image_dir, predictor_dir, vars = NULL, median_pairs = c("own", "shifted"),
+                                  flat_slope = 2) {
   shifted <- match.arg(median_pairs) == "shifted"
   satid <- substr(file, 1, 4)
   sensor <- landsat_sensor(satid)
@@ -67,15 +71,14 @@ landsat_feature_stack <- function(file, image_dir, predictor_dir, vars = NULL, m
   # Map layers
   if ("esalc" %in% vars) r[["esalc"]] <- static("ESALC.tif")
   if ("esaw" %in% vars) r[["esaw"]] <- static("ESAW.tif")
-  if ("slope" %in% vars) r[["slope"]] <- static("slope.tif") / 100
-  if ("hillshade" %in% vars) {
-    dem <- terra::rast(dem_path(predictor_dir))
-    cen <- st_coordinates(st_transform(st_centroid(st_as_sfc(st_bbox(dem))), 4326))
-    sun <- landsat_sun(file, lon = cen[1, "X"], lat = cen[1, "Y"])
-    hill <- shade(terra::terrain(dem, "slope", unit = "radians"),
-                  terra::terrain(dem, "aspect", unit = "radians"), sun$elev, sun$az)
-    hill[static("ESAW.tif") > 0.2] <- median(terra::values(hill, mat = FALSE), na.rm = TRUE)
-    r[["hillshade"]] <- fill_missing(hill)
+  if (any(c("slope", "hillshade") %in% vars)) {
+    sun <- function(dem) {
+      cen <- st_coordinates(st_transform(st_centroid(st_as_sfc(st_bbox(dem))), 4326))
+      landsat_sun(file, lon = cen[1, "X"], lat = cen[1, "Y"])
+    }
+    ter <- model_terrain(terra::rast(dem_path(predictor_dir)), static("slope.tif") / 100, sun, vars, flat_slope,
+                         function() static("ESAW.tif"))
+    for (nm in names(ter)) r[[nm]] <- ter[[nm]]
   }
 
   # Differences from the median image
@@ -266,6 +269,9 @@ check_landsat_model <- function(model, sensor = NULL, quiet = FALSE) {
     fits(is.matrix(p) && identical(colnames(p), mod$classes) && all(is.finite(p)) && abs(sum(p) - 1) < 1e-6,
          "it cannot predict", if (is.character(p)) paste0(": ", p))
   }
+  fs <- mod$info$flat_slope
+  fits(is.null(fs) || (is.numeric(fs) && length(fs) == 1 && is.finite(fs) && fs >= 0 && fs < 30),
+       "its info$flat_slope is not a slope in degrees")
   if (length(bad)) {
     stop(label, " does not fit the predictors of snowman ", utils::packageVersion("snowman"), ":\n- ",
          paste(bad, collapse = "\n- "), call. = FALSE)
@@ -336,6 +342,35 @@ landsat_bands <- function(r, satid, b1 = NA) {
   if (!oli) r <- c(const(b1), r)
   names(r) <- c("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B10", "QA", "RADSAT")
   r
+}
+
+# Internal: slope (degrees) and hillshade as a model needs them; dem: elevation on the grid of the image; slope: slope.tif;
+# sun: function(dem) that gives the sun's position (elev, az). flat_slope, a number: ground less steep than this is flat,
+# water or land, with slope 0 and the hillshade of level ground, so that neither the artefacts that some elevation models have
+# on water nor a water mask reach the model (slope from the DEM: slope.tif of snowman before 0.5.0 is 0 on the
+# water of WorldCover). NULL: the models made until December 2026 were trained with that water mask.
+model_terrain <- function(dem, slope, sun, vars, flat_slope = 2, esaw) {
+  out <- list()
+  tan_dem <- terra::terrain(dem, "slope", unit = "radians")
+  if (is.null(flat_slope)) {
+    mask <- esaw() > 0.2
+    slope[mask] <- 0
+  } else {
+    slope <- terra::cover(tan_dem * 180 / pi, slope)          # (the outermost pixels have no slope from the DEM)
+    flat <- slope < flat_slope
+  }
+  if ("hillshade" %in% vars) {
+    s <- sun(dem)
+    hill <- terra::shade(tan_dem, terra::terrain(dem, "aspect", unit = "radians"), s$elev, s$az)
+    if (is.null(flat_slope)) {
+      hill[mask] <- stats::median(terra::values(hill, mat = FALSE), na.rm = TRUE)
+    } else {
+      hill <- terra::ifel(flat, sin(s$elev * pi / 180), hill)
+    }
+    out$hillshade <- fill_missing(hill)
+  }
+  if ("slope" %in% vars) out$slope <- if (is.null(flat_slope)) slope else terra::ifel(flat, 0, slope)
+  out
 }
 
 # Internal: the darkest pixels of Landsat 8-9. The atmospheric correction can take so much off the visible and near infrared

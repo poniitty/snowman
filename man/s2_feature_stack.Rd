@@ -4,7 +4,14 @@
 \alias{s2_feature_stack}
 \title{Sentinel-2 Feature Stack for the Classifier}
 \usage{
-s2_feature_stack(file, image_dir, predictor_dir, baseline = NA, vars = NULL)
+s2_feature_stack(
+  file,
+  image_dir,
+  predictor_dir,
+  baseline = NA,
+  vars = NULL,
+  flat_slope = NULL
+)
 }
 \arguments{
 \item{file}{File name of the image.}
@@ -17,6 +24,10 @@ s2_feature_stack(file, image_dir, predictor_dir, baseline = NA, vars = NULL)
 
 \item{vars}{Optional names of the model predictors: only the layers needed for them are calculated.
 NULL (default) calculates all.}
+
+\item{flat_slope}{Ground less steep than this (degrees) counts as flat, water or land: slope 0 and the hillshade of level
+ground, see \code{\link[=landsat_feature_stack]{landsat_feature_stack()}}. NULL (default): as in the training data until now, slope is 0 and hillshade the median
+of the landscape where ESA WorldCover has more than 20 \% water. \code{\link[=classify_sentinel2]{classify_sentinel2()}} takes it from \code{info$flat_slope} of the model.}
 }
 \value{
 A SpatRaster.

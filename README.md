@@ -149,6 +149,7 @@ For each pixel, snowman fits a binomial generalised additive model (a cyclic spl
 | `gamr2` | Deviance explained by the fitted curve |
 | `scd_se`, `melt_se`, `ns_se` | Standard errors (days) of snow cover duration, melt-out and onset |
 | `melt_nobs`, `ns_nobs` | Observations within ±30 days of melt-out and onset |
+| `water`, `water_share` | water according to the classified images (more often water than land), and the share of the snow-free images with water |
 | `esalc`, `elevation`, `ndvi` | ESA WorldCover class, elevation and median NDVI, for further analysis |
 
 `melt` and `ns` are left empty where the curve never crosses 0.5 (snow all year or never). The standard errors are conservative and are best read as a relative measure of reliability. Together with `melt_nobs` and `ns_nobs`, they show where the critical times of the year are poorly covered by observations.

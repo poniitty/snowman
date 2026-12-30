@@ -31,6 +31,10 @@ paired one band off in their training data (`mr_diff_B7` = median B7 minus the s
 median, say so in `info$median_pairs = "own"`, and have no `mr_diff_B1` (these sensors have no coastal band) and no
 temperature.
 
+**Slope and hillshade** of a model with `info$flat_slope` (a number of degrees, from the fitting script of 30 December 2026) come from the
+elevation model alone: ground less steep than this has slope 0 and the hillshade of level ground. A model without it was trained
+with the water mask of ESA WorldCover in these two layers, and `classify_landsat()` and `classify_sentinel2()` give it the same.
+
 When the package is installed, this folder becomes `<library>/snowman/extdata/models/`, and the
 functions find the models with `snowman_model_file("LC08")` etc. A `model_dir` (classify_landsat) or
 `model_file` (Sentinel-2 functions) given by the user takes precedence.
