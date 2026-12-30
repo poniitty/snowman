@@ -37,6 +37,8 @@ s2_scl_classes <- list(cloud = c(8, 9), cirrus = 10, cshadow = 3, snow = 11, wat
 #' scale of the earlier baselines (reflectance x 10000). The baseline is taken from `baseline` (the
 #' `PROCESSING_BASELINE` column of the scene table) when known, otherwise from the acquisition date
 #' (baseline 04.00 was introduced on 25 January 2022), as recommended by the Planetary Computer.
+#' In scenes of earlier baselines a very dark pixel (deep shade, dark water) can be 0 in a visible or near infrared band
+#' although it was seen; such a band gets the darkest value, 1.
 #'
 #' @param file File name of the image (e.g. `S2A_MSIL2A_T33WXR_20170903_20210512_105031GMT.tif`).
 #' @param image_dir Directory of the image.
@@ -51,11 +53,30 @@ read_sentinel2 <- function(file, image_dir, baseline = NA) {
   refl <- r[[refl_b]]
   if (s2_needs_offset(file, baseline)) {
     refl <- terra::clamp(refl - 1000, lower = 1, values = TRUE)
+  } else {
+    refl <- s2_fill_dark(refl, scl)
   }
   r <- c(refl, scl)
   r <- terra::mask(r, scl, maskvalues = c(NA, 0))
   names(r) <- c(refl_b, "SCL")
   r
+}
+
+# Internal: very dark pixels of scenes before processing baseline 04.00. A negative reflectance (deep shade, dark water) was
+# cut off at 0 there, which also means "no data"; later baselines keep it, and it becomes 1 in read_sentinel2(). So a visible
+# or near infrared band of 0 becomes 1 too where the pixel was seen: SCL (not 0 or 1, saturated or defective) and both
+# shortwave infrared bands have data. At the edge of a swath some bands end before the others: a band is not
+# filled where a visible band shows a pixel that is not dark (reflectance above 0.1).
+s2_fill_dark <- function(refl, scl) {
+  if (!all(c("B11", "B12") %in% names(refl))) return(refl)
+  seen <- !is.na(refl[["B11"]]) & !is.na(refl[["B12"]]) & !is.na(scl) & scl > 1
+  vis <- base::intersect(c("B02", "B03", "B04"), names(refl))
+  if (length(vis)) {
+    bright <- terra::app(refl[[vis]], function(x) rowSums(x > 1000, na.rm = TRUE) > 0)
+    seen <- seen & bright == 0
+  }
+  for (b in setdiff(names(refl), c("B11", "B12"))) refl[[b]] <- terra::ifel(is.na(refl[[b]]) & seen, 1, refl[[b]])
+  refl
 }
 
 # Internal: layer names of an image (images of early versions without names had all 13 layers)

@@ -239,3 +239,20 @@ test_that("a site without land cover gets the model fitted without it", {
   # a model that does not use land cover is used everywhere
   save("B6", "latest_LC08.rds"); expect_equal(basename(site_model_file("LC08", p, d)), "latest_LC08.rds")
 })
+
+test_that("very dark pixels of Sentinel-2 before baseline 04.00 are read as the darkest value", {
+  d <- tempfile(); dir.create(d); on.exit(unlink(d, recursive = TRUE))
+  b <- c("B02", "B03", "B04", "B08", "B11", "B12", "SCL")
+  r <- terra::rast(nrows = 1, ncols = 6, xmin = 0, xmax = 60, ymin = 0, ymax = 10, crs = "EPSG:32634", nlyrs = 7, names = b)
+  #        dark, all vis dark, bright edge, no data, no SWIR, defective
+  terra::values(r) <- rbind(c(0, 300, 200, 400, 90, 80, 2), c(0, 0, 0, 0, 90, 80, 6), c(0, 4000, 4000, 4000, 900, 800, 11),
+                            rep(0, 7), c(0, 300, 200, 400, 0, 0, 2), c(0, 300, 200, 400, 90, 80, 1))
+  old <- "S2A_MSIL2A_T34WEC_20190410_20190410_101031GMT.tif"; new <- "S2A_MSIL2A_T34WEC_20230410_20230410_101031GMT.tif"
+  for (f in c(old, new)) terra::writeRaster(r, file.path(d, f), datatype = "INT2U", NAflag = 0)
+  v <- terra::values(read_sentinel2(old, d))
+  expect_equal(unname(v[, "B02"]), c(1, 1, NA, NA, NA, NA))
+  expect_equal(unname(v[, "B08"]), c(400, 1, 4000, NA, 400, 400))
+  expect_equal(unname(v[2, c("B03", "B04", "B11")]), c(1, 1, 90))
+  # after 04.00 a 0 is always missing data
+  expect_true(all(is.na(terra::values(read_sentinel2(new, d))[, "B02"])))
+})

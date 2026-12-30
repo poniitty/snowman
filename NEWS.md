@@ -1,3 +1,10 @@
+# snowman 0.4.4 (2026-12-30)
+
+* **Very dark pixels of Sentinel-2 images before 2022 get a class.** Before processing baseline 04.00 negative reflectances were cut off at 0,
+  which also means "no data", and `classify_sentinel2()` left out these pixels. `read_sentinel2()` now gives such a visible or near
+  infrared band the darkest value, 1, as in later baselines, where both shortwave infrared bands and SCL have data and no visible band is bright (as
+  at the edge of a swath). Training points extracted with `s2_feature_stack()` get the same values when they are extracted anew.
+
 # snowman 0.4.3 (2026-12-30)
 
 * **Very dark pixels of Landsat 8-9 get a class.** In deep shade and dark water the atmospheric correction can push the visible and
