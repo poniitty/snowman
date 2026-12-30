@@ -120,7 +120,9 @@
 #' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 #' }
 #' @export
-#' @import dplyr sf terra lubridate stringr parallel tibble mgcv
+#' @import sf terra stringr parallel tibble mgcv
+#' @rawNamespace import(dplyr, except = c(intersect, union))
+#' @rawNamespace import(lubridate, except = c(intersect, union, origin))
 calc_snow_variables <- function(image_df, site_name, base_landsat_dir, workers = 1,
                                 chunk_cells = NULL, sensor = NULL, method = c("fast", "gam"),
                                 missing_months = c("low_sun", "all", "none"),

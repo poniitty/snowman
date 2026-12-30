@@ -88,7 +88,7 @@
 #' them on a re-run covering their dates), or NULL if there are none. Scenes that could not be downloaded in this run
 #' are in `attr(result, "failed")`, with the reason (`status`, `message`).
 #' @export
-#' @import rstac dplyr sf terra lubridate stringr parallel tibble readr future future.apply
+#' @import rstac sf terra stringr parallel tibble readr future future.apply
 extract_sentinel2 <- function(aoi,
                             site_name,
                             aoi_size = 2,

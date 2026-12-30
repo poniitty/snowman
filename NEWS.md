@@ -22,6 +22,7 @@
 * **A script that is not run in RStudio could hang for ever.** On Linux, after a few images had been classified in the main process (10 or
   fewer), a later call with parallel workers never ended: the forked workers waited for threads of LightGBM that existed only in the main
   process. All parallel steps now use separate R processes, as in RStudio.
+* No more warnings about replaced imports when snowman is loaded.
 
 # snowman 0.4.1 (2026-12-30)
 

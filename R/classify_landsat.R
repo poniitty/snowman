@@ -60,7 +60,7 @@
 #' # The result is also written to <base_landsat_path>/<site>/snow_variables.tif
 #' }
 #' @export
-#' @import rstac dplyr sf terra lubridate stringr parallel tibble
+#' @import rstac sf terra stringr parallel tibble
 classify_landsat <- function(image_df, site_name, base_landsat_dir, model_dir = NULL, workers = 1, force = FALSE,
                              max_failed = 0.05) {
   # Define directories for predictors and classifications
