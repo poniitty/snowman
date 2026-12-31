@@ -52,7 +52,6 @@ calc_static_predictors <- function(image_df, site_name, base_landsat_dir) {
     # SLOPE
     slp <- terra::terrain(dem, "slope", unit = "degrees")
     slp <- terra::project(slp, r)
-    slp[esaw > 0.2] <- 0
     names(slp) <- "slope"
     terra::writeRaster(round(slp * 100), paste0(predictor_dir, "/slope.tif"),
                        filetype = "GTiff", overwrite = TRUE, datatype = "INT2U")

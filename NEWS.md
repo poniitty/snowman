@@ -1,3 +1,16 @@
+# snowman 0.5.0 (2026-12-30)
+
+* **Water comes from the classified images.** `calc_snow_variables()` adds two layers to `snow_variables.tif`: `water` (1 where a pixel was more
+  often water than land among its cloud-free, snow-free classes, and was not nearly always snow or ice: settings `water_min_obs`, `water_max_snow`) and `water_share`. They use all images of
+  the site instead of ESA WorldCover's single year, and exist everywhere. `esalc` is still WorldCover; where WorldCover has no data
+  (Antarctica) it is 8 on the classified water and 0 elsewhere, so that kinos and ruska find the water there.
+* **Models without any land cover.** Until now slope was set to 0, and hillshade to its median, on the water of WorldCover, which carried that map
+  into the models. For models that say so (`info$flat_slope`, from the new fitting script) all ground below 2 degrees, water or land, now
+  has slope 0 and the hillshade of level ground, from the DEM alone. The models included now were trained with the water mask and still get it:
+  their classifications do not change.
+* `slope.tif` is no longer 0 on water. Sites made earlier can stay as they are.
+* `landsat_feature_stack()` and `s2_feature_stack()` have the argument `flat_slope`. The default for Landsat is 2 degrees.
+
 # snowman 0.4.4 (2026-12-30)
 
 * **Very dark pixels of Sentinel-2 images before 2022 get a class.** Before processing baseline 04.00 negative reflectances were cut off at 0,

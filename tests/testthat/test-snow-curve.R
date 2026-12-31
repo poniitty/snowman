@@ -26,3 +26,11 @@ test_that("the fast method agrees with mgcv", {
                       snow_curve_basis(d$doy), lambdas, knot_step = 0)
   expect_lt(abs(a$melt - b$melt), 3); expect_lt(abs(a$scd - b$scd), 3); expect_equal(a$scd_raw, b$scd_raw)
 })
+
+test_that("water is what was more often water than land, and not nearly always snow", {
+  k <- cbind(land = c(1, 9, 5, 0, 0, 0, 2), water = c(9, 1, 5, 5, 3, 0, 4), snow = c(5, 5, 0, 200, 0, 0, 0))
+  w <- classified_water(k)
+  #                        lake, land, tie, nearly always ice, too few, never seen, 6 images
+  expect_equal(w$water, c(1, 0, 0, 0, 0, NA, 1))
+  expect_equal(w$water_share, c(0.9, 0.1, 0.5, 1, NA, NA, 4 / 6))
+})

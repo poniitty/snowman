@@ -9,7 +9,8 @@ landsat_feature_stack(
   image_dir,
   predictor_dir,
   vars = NULL,
-  median_pairs = c("own", "shifted")
+  median_pairs = c("own", "shifted"),
+  flat_slope = 2
 )
 }
 \arguments{
@@ -25,6 +26,10 @@ landsat_feature_stack(
 \item{median_pairs}{The image band that is subtracted from each band of the median image: \code{"own"} (default), the
 same band; \code{"shifted"}, the next one, as in the training data of the TM and ETM+ models made until December
 2026.}
+
+\item{flat_slope}{Ground less steep than this (degrees) counts as flat, water or land: its slope is 0 and its hillshade that
+of level ground (the sine of the sun's elevation). Default 2. NULL: as for the models made until December 2026 (without
+\code{info$flat_slope}), slope is 0 and hillshade the median of the landscape where ESA WorldCover has more than 20 \% water.}
 }
 \value{
 A SpatRaster with the quality flags (\code{QA}, NA where a band has no data), the bands (\code{B1}-\code{B7}, with the

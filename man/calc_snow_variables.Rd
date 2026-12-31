@@ -22,7 +22,9 @@ calc_snow_variables(
   min_obs = 20,
   threshold = 0.5,
   window = 30,
-  temp_dir = NULL
+  temp_dir = NULL,
+  water_min_obs = 5,
+  water_max_snow = 0.9
 )
 }
 \arguments{
@@ -92,6 +94,10 @@ are counted (\code{melt_nobs}, \code{ns_nobs}; default 30).}
 
 \item{temp_dir}{Directory for the temporary per-image files. NULL (default): \code{tmp_snowvars} in the
 site folder. On HPC systems the node-local disk (e.g. \code{Sys.getenv("TMPDIR")}) is faster.}
+
+\item{water_min_obs, water_max_snow}{The water layer: a pixel is water if it was classified more often as water than as land,
+has at least \code{water_min_obs} (default 5) images with one of the two classes, and was snow (or ice) in at most the share
+\code{water_max_snow} (default 0.9) of its cloud-free images.}
 }
 \value{
 A SpatRaster object containing the snow variables (also written to
@@ -109,7 +115,9 @@ probability weights (< 1) count an image as less than one observation; use them 
 measure of reliability (they grow with fewer, noisier or badly timed observations) rather than as
 calibrated confidence intervals. The observation density at the critical times:
 \code{melt_nobs}, \code{ns_nobs} (observations within +-\code{window} days of melt-out and onset, over all
-years); and \code{esalc}, \code{elevation}, \code{ndvi}. The settings (package version, sensor, method, image
+years); the water: \code{water} (1 water, 0 not, NA never seen without clouds) and \code{water_share} (images with water as a share of those
+with water or land, NA with fewer than \code{water_min_obs}), from the classes of all images; and \code{esalc}, \code{elevation}, \code{ndvi}.
+Where there is no land cover (ESA WorldCover leaves out Antarctica), \code{esalc} is 8 on this water and 0 elsewhere. The settings (package version, sensor, method, image
 period, thresholds) are stored with the result as metadata tags: see \code{terra::metags(result)}.
 }
 \description{

@@ -136,7 +136,7 @@ Inputs of the classifiers, also used by kinos and ruska. All on the site grid.
 | File | Content | Unit |
 |---|---|---|
 | `COPDEM.tif` | elevation, Copernicus GLO-30 DEM (`ALOSDEM.tif` in sites made by older versions) | m |
-| `slope.tif` | slope x 100, set to 0 where more than 20 % of the pixel is water | degrees x 100 (`INT2U`) |
+| `slope.tif` | slope x 100, from the elevation model alone (until snowman 0.5.0: 0 where more than 20 % of the pixel is water in WorldCover) | degrees x 100 (`INT2U`) |
 | `ESALC.tif` | ESA WorldCover 2021 land cover, the most common 10 m class in the pixel: 10 trees, 20 shrubland, 30 grassland, 40 cropland, 50 built-up, 60 bare/sparse vegetation, 70 snow and ice, 80 water, 90 wetland, 95 mangroves, 100 moss and lichen; 0 no data (everywhere in Antarctica) | class code |
 | `ESAW.tif` | share of the pixel that is water in WorldCover | 0-1 |
 | `medianlandsat_<month>.tif` | (Landsat) median cloud-free reflectance of the month over up to 50 clearest images, layers `B1` ... `B7` in OLI order (B2 blue, B3 green, B4 red, B5 NIR, B6 SWIR1, B7 SWIR2; TM/ETM+ bands are aligned to these, B1 is empty for them). Gaps filled by a 5x5 mean | DN, as the images |
@@ -202,7 +202,9 @@ Written by `calc_snow_variables()` into the site folder, in sites made by older 
 | `ns` | snow onset: the first day after the curve's minimum on which the probability rises above `threshold` | day of year |
 | `scd_se`, `melt_se`, `ns_se` | standard errors of `scd`, `melt`, `ns` (delta method from the curve's covariance; capped at 182.5) | days |
 | `melt_nobs`, `ns_nobs` | observations within ±`window` (30) days of melt-out and onset, over all years | count |
-| `esalc` | ESA WorldCover class / 10 (1 trees, 2 shrubland, 3 grassland, 4 cropland, 5 built-up, 6 bare, 7 snow and ice, 8 water, 9 wetland, 10 moss and lichen) | class |
+| `water` | water in the classified images: more often water than land among the cloud-free, snow-free classes, and not nearly always snow or ice | 1 water, 0 not |
+| `water_share` | images with water as a share of those with water or land | 0-1 |
+| `esalc` | ESA WorldCover class / 10 (1 trees, 2 shrubland, 3 grassland, 4 cropland, 5 built-up, 6 bare, 7 snow and ice, 8 water, 9 wetland, 10 moss and lichen). Where WorldCover has no data (Antarctica): 8 on the classified water, 0 elsewhere | class |
 | `elevation` | elevation (from `COPDEM.tif`) | m |
 | `ndvi` | median NDVI (from `medianindices.tif`) | |
 
