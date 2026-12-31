@@ -244,3 +244,20 @@ test_that("there can be many more download workers than cores", {
   expect_equal(future::nbrOfWorkers(), 4, ignore_attr = TRUE)
   future::plan(future::sequential)
 })
+
+test_that("Sentinel-2 entries of both forms of the catalogue are read alike", {
+  new <- list(id = "S2A_MSIL2A_20261230T110351_R094_T32VMN_20261230T153444",
+              properties = list(platform = "sentinel-2a", datetime = "2026-12-30T11:03:51.024000Z", created = "2026-12-31T19:53:46.085511Z",
+                                `grid:code` = "MGRS-32VMN", `proj:code` = "EPSG:32632"))
+  old <- list(id = "S2A_MSIL2A_20261127T105321_R051_T32VMN_20261127T152002",
+              properties = list(platform = "Sentinel-2A", datetime = "2026-11-27T10:53:21.024000Z", `s2:mgrs_tile` = "32VMN", `proj:epsg` = 32632L,
+                                `s2:generation_time` = "2026-11-27T15:20:02.000000Z"))
+  x <- s2_catalogue_entry(new)
+  expect_equal(x$properties$platform, "Sentinel-2A"); expect_equal(x$properties$`s2:mgrs_tile`, "32VMN"); expect_equal(x$properties$`proj:epsg`, 32632L)
+  expect_equal(s2_item_file(x), "S2A_MSIL2A_T32VMN_20261230_20261231_110351GMT.tif")
+  expect_equal(s2_short(x$properties$platform), "S2A")
+  expect_identical(s2_catalogue_entry(old), old)
+  # without grid:code the tile is in the name of the image
+  new$properties$`grid:code` <- NULL
+  expect_equal(s2_catalogue_entry(new)$properties$`s2:mgrs_tile`, "32VMN")
+})
