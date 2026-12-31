@@ -299,13 +299,31 @@ stac_with_retry <- function(request, watch = new_watch(), label = "STAC request"
 # Internal: STAC search over the whole period, following the API's paging (no limit of 1000 items)
 stac_search_all <- function(collection, aoi, start_date, end_date, watch = new_watch()) {
   bb <- sf::st_bbox(sf::st_transform(aoi, 4326))
-  stac_with_retry(function() {
+  it <- stac_with_retry(function() {
     rstac::stac(stac_url()) %>%
       rstac::stac_search(collections = collection, bbox = as.numeric(bb),
                          datetime = stac_datetime(start_date, end_date), limit = 1000) %>%
       rstac::get_request() %>%
       rstac::items_fetch(progress = FALSE)
   }, watch, paste("The search in the catalogue", collection))
+  if (collection == "sentinel-2-l2a") it$features <- lapply(it$features, s2_catalogue_entry)
+  it
+}
+
+# Internal: a Sentinel-2 entry of the catalogue in the form that snowman reads. Images from 30 November 2026 on have
+# platform "sentinel-2a" (before: "Sentinel-2A"), the tile only in grid:code ("MGRS-32VMN"; before: s2:mgrs_tile "32VMN") and
+# the projection in proj:code ("EPSG:32632"; before: proj:epsg 32632). Entries of the earlier form stay as they are.
+s2_catalogue_entry <- function(x) {
+  p <- x$properties
+  if (!is.null(p$platform)) p$platform <- sub("^sentinel-2([a-z])$", "Sentinel-2\\U\\1", p$platform, perl = TRUE)
+  if (is.null(p$`s2:mgrs_tile`)) {
+    from <- c(p$`grid:code`, x$id, p$`s2:product_uri`)
+    tile <- stringr::str_match(from, "(?:MGRS-|_T)([0-9]{2}[A-Z]{3})(?:_|$)")[, 2]
+    if (any(!is.na(tile))) p$`s2:mgrs_tile` <- tile[!is.na(tile)][1]
+  }
+  if (is.null(p$`proj:epsg`) && !is.null(p$`proj:code`)) p$`proj:epsg` <- as.integer(sub("^EPSG:", "", p$`proj:code`))
+  x$properties <- p
+  x
 }
 
 # Internal: runs `run()`, which reads the files `hrefs` (map tiles: all of them are needed) with GDAL, until it works. After a

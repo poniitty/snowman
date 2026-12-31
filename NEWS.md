@@ -1,3 +1,9 @@
+# snowman 0.5.1 (2026-12-31)
+
+* **Sentinel-2 images from 30 November 2026 on are found again.** The catalogue of the Planetary Computer describes them in a new
+  form (other names for the satellite, the tile and the projection), and `extract_sentinel2()` passed over them without a message. Both
+  forms are read now; run `extract_sentinel2()` again to add the missing images.
+
 # snowman 0.5.0 (2026-12-30)
 
 * **Water comes from the classified images.** `calc_snow_variables()` adds two layers to `snow_variables.tif`: `water` (1 where a pixel was more
