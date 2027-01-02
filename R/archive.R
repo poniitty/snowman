@@ -363,11 +363,28 @@ check_vrt <- function(vrt, urls) {
 # Internal: a plan with `workers` separate R processes. Forked processes (future's "multicore") must not be used: in downloads
 # they share the open connections of the main process to the server and wait for each other's answers for ever, and in the
 # classification they wait for ever for the threads of LightGBM when the main process has used it before.
+# Each worker gets one OpenMP thread and may run on all cores of the job: where the environment binds OpenMP threads to cores
+# (OMP_PROC_BIND, as on some clusters), every worker would bind itself to the same first core, and a session that is
+# bound already hands its single core down to the processes that it starts. The session's own settings are put back.
 start_worker_plan <- function(workers) {
   # downloads wait for the network, so more workers than cores are fine: parallelly warns about them, and refuses three times as many
   old <- options(parallelly.maxWorkers.localhost = c(Inf, Inf))
   on.exit(options(old))
-  if (workers <= 1) future::plan(future::sequential) else future::plan(future::multisession, workers = workers)
+  if (workers <= 1) {
+    future::plan(future::sequential)
+    return(invisible(NULL))
+  }
+  old_env <- omp_single_thread_env()
+  on.exit(restore_env(old_env), add = TRUE)
+  if (identical(Sys.info()[["sysname"]], "Linux")) {
+    own <- tryCatch(parallel::mcaffinity(), error = function(e) NULL)
+    if (length(own)) {
+      on.exit(try(parallel::mcaffinity(own), silent = TRUE), add = TRUE)
+      cpus <- job_cpus()
+      if (length(setdiff(cpus, own))) try(parallel::mcaffinity(cpus), silent = TRUE) else release_core_binding()
+    }
+  }
+  future::plan(future::multisession, workers = workers)
   invisible(NULL)
 }
 

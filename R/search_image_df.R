@@ -81,7 +81,7 @@ search_image_df <- function(site_name, base_landsat_dir, workers = 1){
   covs <- if (Sys.info()["sysname"] == "Windows" || workers <= 1) {
     lapply(new$file, calc_coverages, image_dir = area_landsat_dir)
   } else {
-    mclapply(new$file, calc_coverages, image_dir = area_landsat_dir, mc.cores = workers)
+    mclapply(new$file, function(f) { release_core_binding(); calc_coverages(f, image_dir = area_landsat_dir) }, mc.cores = workers)
   }
   new <- full_join(new, bind_rows(covs), by = "file")
   # columns read as text or numbers in the old table stay so
@@ -114,7 +114,7 @@ search_image_df_s2 <- function(site_name, image_dir, tifs, workers = 1) {
   covs <- if (Sys.info()["sysname"] == "Windows" || workers <= 1) {
     lapply(new$file, calc_coverages_s2, image_dir = image_dir)
   } else {
-    mclapply(new$file, calc_coverages_s2, image_dir = image_dir, mc.cores = workers)
+    mclapply(new$file, function(f) { release_core_binding(); calc_coverages_s2(f, image_dir = image_dir) }, mc.cores = workers)
   }
   new <- full_join(new, bind_rows(covs), by = "file")
   s2s <- bind_rows(s2s, new) %>% arrange(date)
