@@ -287,7 +287,7 @@ calc_predictors_s2 <- function(image_df, site_name, base_sentinel2_dir, max_per_
   }
   if (workers > 1) {
     old_plan <- future::plan()
-    future::plan(future::multisession, workers = workers)
+    start_worker_plan(workers)
     on.exit(future::plan(old_plan), add = TRUE)
   }
   image_dir <- file.path(base_sentinel2_dir, site_name, "imagery")

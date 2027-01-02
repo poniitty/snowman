@@ -41,3 +41,16 @@ test_that("areas in degrees are measured in the site's projection, without s2 an
   x <- sf::st_sf(id = 1:2, geometry = c(square(5e5), square(5.5e5)))
   expect_equal(area_m2(sf::st_transform(x, 4326), 32634), c(4e8, 4e8), tolerance = 1e-4)
 })
+
+test_that("workers may use all cores of the job, also when the session is bound to one", {
+  skip_on_os(c("windows", "mac", "solaris")); skip_on_cran()
+  own <- parallel::mcaffinity(); skip_if(length(own) < 2)
+  env <- Sys.getenv(c("OMP_PROC_BIND", "OMP_NUM_THREADS"), unset = NA); old <- future::plan()
+  on.exit({ parallel::mcaffinity(own); restore_env(env); future::plan(old) })
+  parallel::mcaffinity(own[1]); Sys.setenv(OMP_PROC_BIND = "true"); Sys.unsetenv("OMP_NUM_THREADS")
+  start_worker_plan(2)
+  w <- future.apply::future_lapply(1:2, function(i) list(length(parallel::mcaffinity()), Sys.getenv("OMP_PROC_BIND"), Sys.getenv("OMP_NUM_THREADS")))
+  for (x in w) { expect_gt(x[[1]], 1); expect_equal(x[[2]], "false"); expect_equal(x[[3]], "1") }
+  # the session itself is as it was
+  expect_equal(parallel::mcaffinity(), own[1]); expect_equal(Sys.getenv("OMP_PROC_BIND"), "true"); expect_equal(Sys.getenv("OMP_NUM_THREADS"), "")
+})

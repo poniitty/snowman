@@ -1,3 +1,10 @@
+# snowman 0.5.2 (2027-01-02)
+
+* **All parallel steps use all cores again on systems that bind OpenMP threads to cores** (as CSC Roihu; lines such as
+  `Process 2213865 level 1 thread 000 affinity 0` in the console are a sign of it). The workers of the download, of checking and joining the images
+  and of the predictors bound themselves to the same first core and took turns on it. The classification, the
+  geolocation and the snow variables were protected already. Results do not change.
+
 # snowman 0.5.1 (2026-12-31)
 
 * **Sentinel-2 images from 30 November 2026 on are found again.** The catalogue of the Planetary Computer describes them in a new
